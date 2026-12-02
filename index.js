@@ -1,7 +1,7 @@
 // Continuous 2D Colour Editor for Safelight
 // Copyright (c) 2026 Anthony Reimche. MIT License.
 //
-// A Capture One-style continuous colour editor. Instead of eight fixed hue
+// A continuous colour editor. Instead of eight fixed hue
 // buckets, you drop points anywhere on a hue/saturation wheel; each point
 // selects a smooth 2D region of colour (a disc on the chromaticity plane) and
 // reshapes its hue, saturation and luminance. The per-pixel work runs on the GPU
@@ -13,8 +13,9 @@
 // anchored, and luminance is a hue-preserving gain.
 //
 // The loader reads only `activate` and `deactivate`. The other named exports (wheel
-// geometry and drawing, rgb2hsl, canvasPointToUv) are there so index.test.mjs can import them.
+// geometry and drawing, rgb2hsl) are there so index.test.mjs can import them.
 
+const NAME = "Continuous 2D Colour Editor"; // safelight.json's name, which core shows
 const STAGE_ID = "color2d-editor.color";
 const PANEL_ID = "color2d-editor.panel";
 const SLOT_ID = "color2d-editor.picker-overlay";
@@ -38,10 +39,10 @@ const ZERO4 = [0, 0, 0, 0];
 function buildUniforms() {
   const u = [];
   for (let i = 0; i < MAX_POINTS; i++) {
-    u.push({ key: `uCP${i}A`, glslType: "vec4", default: [0, 0, 0, 0] });
-    u.push({ key: `uCP${i}B`, glslType: "vec4", default: [0, 0, 0, 0] });
+    u.push({ key: `uCP${i}A`, glslType: "vec4", default: [0, 0, 0, 0], label: `Point ${i + 1} selection` });
+    u.push({ key: `uCP${i}B`, glslType: "vec4", default: [0, 0, 0, 0], label: `Point ${i + 1} adjustment` });
   }
-  u.push({ key: "uCPCount", glslType: "int", default: 0 });
+  u.push({ key: "uCPCount", glslType: "int", default: 0, label: "Points" });
   return u;
 }
 
@@ -136,7 +137,7 @@ vec3 c2d_apply(vec3 col) {
     float L = c2d_luma(rgb);
     rgb = mix(vec3(L), rgb, clamp(1.0 + satAdj, 0.0, 2.0));
   }
-  if (abs(lumAdj) > 1e-4) rgb *= 1.0 + lumAdj * ${gain}; // hue-preserving luminance
+  if (abs(lumAdj) > 1e-4) rgb *= max(1.0 + lumAdj * ${gain}, 0.0); // hue-preserving luminance
   return clamp(rgb, 0.0, 1.0);
 }
 `;
@@ -147,16 +148,23 @@ const STAGE_GLSL = `c = c2d_apply(c);`;
 // Default tuning (also the Preferences defaults): gain 0.6, threshold 0.10 — the
 // same constants the core HSL mixer uses.
 const DEFAULT_LUM_STRENGTH = 60; // → gain 0.60
+// Past 100 a Luminance of -100 would drive the gain below zero; a value saved
+// before the cap is read as 100.
+const MAX_LUM_STRENGTH = 100;
 const DEFAULT_NEUTRAL_PROTECT = 10; // → threshold 0.10
 // New-point selection defaults (also the Preferences defaults). These map the
-// same way the per-point Range/Smooth sliders do: range = v/100 * 1.5, soft = v/100.
+// same way the per-point Range/Smoothness sliders do: range = v/100 * 1.5, soft = v/100.
 const DEFAULT_RANGE = 40; // → disc radius 0.60
 const DEFAULT_SMOOTH = 50; // → softness 0.50
+// What a new point does once all MAX_POINTS are used, from the wheel and the
+// image alike.
+const WHEN_FULL_IGNORE = "ignore";
+const WHEN_FULL_RETARGET = "retarget";
 
 export function buildStage(lumGain, neutral) {
   return {
     id: STAGE_ID,
-    name: "2D Colour Editor",
+    name: NAME,
     phase: "display-adjust",
     priority: 10, // colour-shape first, before creative effects (vignette/grain)
     // The display's own space: the host adds no clip ahead of the stage, so
@@ -165,6 +173,7 @@ export function buildStage(lumGain, neutral) {
     glsl: STAGE_GLSL,
     helpers: buildHelpers(neutral, lumGain),
     uniforms: buildUniforms(),
+    dormantWhen: { uCPCount: 0 },
   };
 }
 
@@ -197,7 +206,8 @@ function hslToRgb(h, s, l) {
 // `size` is the canvas's device-pixel backing-store size (CSS size × dpr), so the
 // wheel stays crisp on HiDPI. The rim alpha feathers over ~1.5px centred on the
 // edge, so the circle reads as smooth/round instead of a jagged pixel staircase.
-export function drawWheel(canvas, size) {
+// The rim stroke is Colour Grading's: rgba(0,0,0,0.4), one layout pixel wide.
+export function drawWheel(canvas, size, dpr = 1) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   const img = ctx.createImageData(size, size);
@@ -211,7 +221,7 @@ export function drawWheel(canvas, size) {
       const rad = Math.hypot(dx, dy);
       const idx = (y * size + x) * 4;
       if (rad > 1 + aa) { d[idx + 3] = 0; continue; }
-      let ang = Math.atan2(-dy, dx);
+      let ang = Math.atan2(dy, dx);
       if (ang < 0) ang += TWO_PI;
       const [rr, gg, bb] = hslToRgb(ang / TWO_PI, Math.min(rad, 1), WHEEL_LIGHTNESS);
       const alpha = Math.min(1, Math.max(0, (1 + aa - rad) / (2 * aa)));
@@ -220,6 +230,11 @@ export function drawWheel(canvas, size) {
     }
   }
   ctx.putImageData(img, 0, 0);
+  ctx.beginPath();
+  ctx.arc(r0, r0, r0 - dpr / 2, 0, TWO_PI);
+  ctx.strokeStyle = "rgba(0,0,0,0.4)";
+  ctx.lineWidth = dpr;
+  ctx.stroke();
 }
 
 // sRGB (0..1) -> HSL. Matches the shader's rgb2hsl so a colour picked off the
@@ -245,14 +260,15 @@ export function rgb2hsl(r, g, b) {
 // Wheel geometry (pure, so the hit tests run without a DOM)
 // ---------------------------------------------------------------------------
 
-const HIT_RADIUS = 11; // layout px, a little past the selected marker's 9px radius
+const HIT_RADIUS = 11; // layout px, a little past the selected puck's 8px halo
 
-// Where a point's marker sits in the wheel box, in layout pixels (the units the
-// markers' CSS left/top use). `a` is the point's A vec4: (hueTurns, sat, ...).
+// Where a point's marker sits in a wheel box `size` across. `a` is the point's A
+// vec4: (hueTurns, sat, ...). Hue runs clockwise from the right, as on Colour
+// Grading's wheels.
 export function wheelMarkerPos(a, size) {
   const ang = a[0] * TWO_PI;
   const r = Math.min(a[1], 1) * (size / 2);
-  return { x: size / 2 + r * Math.cos(ang), y: size / 2 - r * Math.sin(ang) };
+  return { x: size / 2 + r * Math.cos(ang), y: size / 2 + r * Math.sin(ang) };
 }
 
 // Pointer position in the wheel box's layout pixels. Interface scale puts CSS
@@ -293,49 +309,75 @@ function makeStore(initial) {
 // Extension entry
 // ---------------------------------------------------------------------------
 
-let _settingsUnsub = null; // api.settings.onChange cleanup
+let _settingsUnsub = null;
 let _retimer = null; // debounce timer for stage re-bake
-let _pickUnsub = null; // picker mode -> pick-drag tool subscription
+let _pickUnsub = null;
+const _pickTimers = new Set();
 
-// A canvas point -> UV of a `width` x `height` frame aligned 1:1 with the
-// canvas. Null off the frame or for the host's blank 1x1 frame.
-export function canvasPointToUv(point, width, height) {
-  if (width < 2 || height < 2) return null;
-  const x = point.x / width;
-  const y = point.y / height;
-  if (x < 0 || x > 1 || y < 0 || y > 1) return null;
-  return { x, y };
+// A warm pick lands in about a second. Right after a photo opens with a cold
+// shader cache, core can hold a sample behind its program builds for minutes,
+// or never answer it, so a pick past PICK_GIVE_UP_MS is dropped: a point
+// appearing long after the click would land on a photo the user has moved on
+// from.
+const PICK_SLOW_MS = 1500;
+const PICK_GIVE_UP_MS = 30000;
+const PICK_NOTICE_HOLD_MS = 4000;
+const GAVE_UP = Symbol("gave up");
+const PICK_WAITING = "Reading the colour you picked. Right after a photo opens this can take a while.";
+const PICK_STUCK = "Your pick didn't land: the photo is still building its adjustments. Pick again in a moment.";
+const PICK_UNREADABLE = "No colour to read there. Pick on the photo once it has loaded.";
+const PICK_NEUTRAL = "That spot is too close to grey to select. Pick a more colourful one.";
+const PICK_FULL = `All ${MAX_POINTS} points are in use. Double-click one on the wheel to remove it.`;
+
+function later(ms, fn) {
+  const id = setTimeout(() => { _pickTimers.delete(id); fn(); }, ms);
+  _pickTimers.add(id);
+  return id;
+}
+
+function cancel(id) {
+  clearTimeout(id);
+  _pickTimers.delete(id);
 }
 
 export function activate(api) {
   const React = api.react;
   const h = React.createElement;
   const { Panel, Slider, PickerIcon } = api.components;
-  const { Button } = api.ui;
+  const { Button, Section, Stack, Row, Badge } = api.ui;
   const useDevelopStore = api.stores.useDevelopStore;
 
   // ---- engine tuning (global preferences, baked into the stage GLSL) ----
   const readTuning = () => ({
-    lumGain: api.settings.get("lumStrength", DEFAULT_LUM_STRENGTH) / 100,
+    lumGain: Math.min(api.settings.get("lumStrength", DEFAULT_LUM_STRENGTH), MAX_LUM_STRENGTH) / 100,
     neutral: api.settings.get("neutralProtect", DEFAULT_NEUTRAL_PROTECT) / 100,
   });
+
+  // The Preferences slider shows the stored number, so a value saved before the
+  // cap is stored back at it.
+  const capLumStrength = () => {
+    if (api.settings.get("lumStrength", DEFAULT_LUM_STRENGTH) > MAX_LUM_STRENGTH) {
+      api.settings.set("lumStrength", MAX_LUM_STRENGTH);
+    }
+  };
+  capLumStrength();
 
   let cur = readTuning();
   api.registerProcessingStage(buildStage(cur.lumGain, cur.neutral));
 
   api.registerSettings({
-    title: "2D Colour Editor",
+    title: NAME, // core titles a section without one by the extension's id
     order: 61, // just after the built-in HSL section
     keywords: ["color", "colour", "2d", "luminance", "neutral", "protect"],
     fields: [
       {
         key: "lumStrength",
         label: "Luminance strength",
-        hint: "How hard the Luminance slider lifts or drops brightness. 60 matches the built-in HSL mixer.",
+        hint: "How hard the Luminance slider lifts or drops brightness. 60 matches the built-in HSL mixer; at 100, Luminance -100 reaches black.",
         type: "number",
         default: DEFAULT_LUM_STRENGTH,
         min: 0,
-        max: 150,
+        max: MAX_LUM_STRENGTH,
         step: 5,
       },
       {
@@ -350,8 +392,8 @@ export function activate(api) {
       },
       {
         key: "defaultRange",
-        label: "Default hue/sat range",
-        hint: "Selection size a freshly-dropped point starts with — how wide a hue/saturation region it covers. Tune to your editing style.",
+        label: "Default range",
+        hint: "The Range a new point starts with: how wide a region of colour it selects.",
         type: "number",
         default: DEFAULT_RANGE,
         min: 5,
@@ -361,12 +403,23 @@ export function activate(api) {
       {
         key: "defaultSmooth",
         label: "Default smoothness",
-        hint: "How soft a freshly-dropped point's selection edge starts. Higher feathers the falloff more.",
+        hint: "The Smoothness a new point starts with: how soft its selection's edge is.",
         type: "number",
         default: DEFAULT_SMOOTH,
         min: 2,
         max: 100,
         step: 1,
+      },
+      {
+        key: "whenFull",
+        label: "When all points are used",
+        hint: `What clicking the wheel or picking from the image does once all ${MAX_POINTS} points are in use.`,
+        type: "select",
+        default: WHEN_FULL_IGNORE,
+        options: [
+          { value: WHEN_FULL_IGNORE, label: "Add nothing" },
+          { value: WHEN_FULL_RETARGET, label: "Move the selected point" },
+        ],
       },
     ],
   });
@@ -375,6 +428,7 @@ export function activate(api) {
   // that fire per drag-tick, so debounce — a shader recompile per tick would jank.
   _settingsUnsub = api.settings.onChange((key) => {
     if (key !== "lumStrength" && key !== "neutralProtect") return;
+    if (key === "lumStrength") capLumStrength();
     if (_retimer) clearTimeout(_retimer);
     _retimer = setTimeout(() => {
       _retimer = null;
@@ -401,14 +455,23 @@ export function activate(api) {
     useDevelopStore.getState().setDynParams({ ...patch, [KCOUNT]: count });
   }
 
-  const commit = () => void useDevelopStore.getState().commitEdit("2D Colour Editor");
+  // The History rail truncates past about 30 characters, so a step leads with its
+  // action; History's tooltip names the tool from the stage.
+  const commit = (label) => void useDevelopStore.getState().commitEdit(label);
 
+  // Only the keys the photo holds: writing zeros for absent keys is a change, so
+  // a never-edited photo would gain a step that changes nothing.
   function clearAll() {
+    const bag = useDevelopStore.getState().paramBag;
     const patch = {};
-    for (let i = 0; i < MAX_POINTS; i++) { patch[KA(i)] = ZERO4; patch[KB(i)] = ZERO4; }
-    patch[KCOUNT] = 0;
+    for (let i = 0; i < MAX_POINTS; i++) {
+      if (bag[KA(i)] !== undefined) patch[KA(i)] = ZERO4;
+      if (bag[KB(i)] !== undefined) patch[KB(i)] = ZERO4;
+    }
+    if (bag[KCOUNT] !== undefined) patch[KCOUNT] = 0;
+    if (Object.keys(patch).length === 0) return;
     useDevelopStore.getState().setDynParams(patch);
-    void useDevelopStore.getState().commitEdit("Reset Colour Editor");
+    commit("Reset colour points");
   }
 
   // ---- shared UI state (picker mode + selected point) ----
@@ -419,58 +482,134 @@ export function activate(api) {
     return ui.get();
   }
 
-  // Drop a point at a chromaticity-disc position (hue turns, saturation), adopting
-  // the user's default selection style. Commits immediately (one undo step) and
-  // selects it. When all slots are full, retarget the selected point instead.
-  function addPointAt(hue, sat) {
-    const bag = useDevelopStore.getState().paramBag;
-    const range = (api.settings.get("defaultRange", DEFAULT_RANGE) / 100) * 1.5;
-    const soft = api.settings.get("defaultSmooth", DEFAULT_SMOOTH) / 100;
-    let free = -1;
-    for (let i = 0; i < MAX_POINTS; i++) if (readB(bag, i)[3] < 0.5) { free = i; break; }
-    if (free >= 0) {
-      writeSlots({ [KA(free)]: [hue, sat, range, soft], [KB(free)]: [0, 0, 0, 1] });
-      commit();
-      ui.set({ selected: free });
-      return;
-    }
-    const selPrev = ui.get().selected;
-    if (selPrev >= 0 && readB(bag, selPrev)[3] >= 0.5) {
-      const a = readA(bag, selPrev);
-      writeSlots({ [KA(selPrev)]: [hue, sat, a[2], a[3]] });
-      commit();
-    }
+  // The Pick button and the wheel's tooltip follow "When all points are used".
+  function useWhenFullSetting() {
+    const [, bump] = React.useState(0);
+    React.useEffect(() => api.settings.onChange((key) => {
+      if (key === "whenFull") bump((n) => n + 1);
+    }), []);
   }
 
-  // Sample the displayed colour under a canvas point and add a selection point.
-  // The captured frame is aligned 1:1 with the displayed canvas, so the press's
-  // canvas point maps straight to it.
+  const retargetsWhenFull = () => api.settings.get("whenFull", WHEN_FULL_IGNORE) === WHEN_FULL_RETARGET;
+  const freeSlot = (bag) => {
+    for (let i = 0; i < MAX_POINTS; i++) if (readB(bag, i)[3] < 0.5) return i;
+    return -1;
+  };
+  const isActive = (bag, i) => i >= 0 && readB(bag, i)[3] >= 0.5;
+  // The point the panel shows as selected: the chosen one, else the first.
+  const selectedSlot = (bag) => {
+    const chosen = ui.get().selected;
+    if (isActive(bag, chosen)) return chosen;
+    for (let i = 0; i < MAX_POINTS; i++) if (isActive(bag, i)) return i;
+    return -1;
+  };
+
+  // Put a point at a chromaticity-disc position (hue turns, saturation): a free
+  // slot with the user's default selection style, or, once every slot is used and
+  // the preference asks for it, the selected point. Returns the slot written and
+  // its history label, or null when nothing was written.
+  function placePoint(hue, sat) {
+    const bag = useDevelopStore.getState().paramBag;
+    const free = freeSlot(bag);
+    if (free >= 0) {
+      const range = (api.settings.get("defaultRange", DEFAULT_RANGE) / 100) * 1.5;
+      const soft = api.settings.get("defaultSmooth", DEFAULT_SMOOTH) / 100;
+      writeSlots({ [KA(free)]: [hue, sat, range, soft], [KB(free)]: [0, 0, 0, 1] });
+      ui.set({ selected: free });
+      return { slot: free, label: "Add colour point" };
+    }
+    const sel = selectedSlot(bag);
+    if (!retargetsWhenFull() || sel < 0) return null;
+    const a = readA(bag, sel);
+    writeSlots({ [KA(sel)]: [hue, sat, a[2], a[3]] });
+    return { slot: sel, label: "Move colour point" };
+  }
+
+  // A new point has nowhere to go: Pick is off.
+  const pickBlocked = (bag) => freeSlot(bag) < 0 && !(retargetsWhenFull() && selectedSlot(bag) >= 0);
+
+  // Ends the pick once the point just placed has used the last place a new one
+  // could go, from the wheel or the image alike.
+  const endPickIfBlocked = () => {
+    if (ui.get().picking && pickBlocked(useDevelopStore.getState().paramBag)) ui.set({ picking: false });
+  };
+
+  // Every pick the user is waiting on shares one notice, and a run of picks that
+  // give up shares one warning. A pick that adds nothing replaces the previous
+  // pick's reason, so repeated picks keep one bar.
+  let picksWaiting = 0;
+  let waitingNotice = null;
+  let waitingHold = null;
+  let stuckNotice = null;
+  let reasonNotice = null;
+  const tell = (message, tone = "info") => api.ui.notify({ message, tone });
+  const dropReason = () => { if (reasonNotice) { reasonNotice.close(); reasonNotice = null; } };
+  const tellReason = (message) => { dropReason(); reasonNotice = tell(message); };
+
+  // Core takes an info notice down AUTO_DISMISS_MS (6 s) after it was shown or
+  // last updated, and a wait can run to PICK_GIVE_UP_MS, so the waiting notice is
+  // updated in place before core's timer runs out.
+  const holdWaitingNotice = () => {
+    waitingHold = later(PICK_NOTICE_HOLD_MS, () => {
+      if (!waitingNotice) return;
+      waitingNotice.update({ message: PICK_WAITING });
+      holdWaitingNotice();
+    });
+  };
+  const showWaitingNotice = () => {
+    if (waitingNotice) return;
+    waitingNotice = tell(PICK_WAITING);
+    holdWaitingNotice();
+  };
+  const closeWaitingNotice = () => {
+    if (!waitingNotice) return;
+    cancel(waitingHold);
+    waitingNotice.close();
+    waitingNotice = null;
+  };
+
+  function addPointAt(hue, sat) {
+    const placed = placePoint(hue, sat);
+    if (placed) commit(placed.label);
+    else tellReason(PICK_FULL);
+    endPickIfBlocked();
+  }
+
+  // Add a selection point at the colour under a canvas point. sampleView leaves
+  // this stage out: points select on the colour the stage receives, not on what
+  // earlier points have made of it. Every outcome but a landed point is told.
   async function sampleColorAt(point) {
-    // Whole body guarded: a sampling failure (capture/decode error,
-    // OffscreenCanvas/getImageData throwing) must never crash the canvas.
+    if (picksWaiting === 0 && stuckNotice) { stuckNotice.close(); stuckNotice = null; }
+    dropReason();
+    picksWaiting++;
+    const slow = later(PICK_SLOW_MS, showWaitingNotice);
+    let giveUp;
+    const gaveUp = new Promise((resolve) => { giveUp = later(PICK_GIVE_UP_MS, () => resolve(GAVE_UP)); });
+    let rgb = null;
     try {
-      const st = useDevelopStore.getState();
-      const bmp = await api.develop.captureFrame(st.previewParams || st.params);
-      const w = bmp.width;
-      const hgt = bmp.height;
-      const uv = canvasPointToUv(point, w, hgt);
-      if (!uv) {
-        bmp.close();
-        return;
-      }
-      const oc = new OffscreenCanvas(w, hgt);
-      const ctx = oc.getContext("2d");
-      ctx.drawImage(bmp, 0, 0);
-      bmp.close();
-      const px = Math.max(0, Math.min(w - 1, Math.round(uv.x * w)));
-      const py = Math.max(0, Math.min(hgt - 1, Math.round(uv.y * hgt)));
-      const d = ctx.getImageData(px, py, 1, 1).data;
-      const [hh, ss] = rgb2hsl(d[0] / 255, d[1] / 255, d[2] / 255);
-      if (ss < 0.04) return; // near-neutral: no meaningful hue to select
-      addPointAt(hh, ss);
+      rgb = await Promise.race([api.develop.sampleView(point, { [KCOUNT]: 0 }), gaveUp]);
     } catch (err) {
       console.warn("[color2d-editor] colour pick failed:", err);
+    } finally {
+      cancel(slow);
+      cancel(giveUp);
+      picksWaiting--;
+      if (picksWaiting === 0) closeWaitingNotice();
     }
+    if (rgb === GAVE_UP) {
+      if (!stuckNotice) stuckNotice = tell(PICK_STUCK, "warning");
+      return;
+    }
+    if (!rgb) {
+      tellReason(PICK_UNREADABLE);
+      return;
+    }
+    const [hh, ss] = rgb2hsl(rgb[0], rgb[1], rgb[2]);
+    if (ss < 0.04) {
+      tellReason(PICK_NEUTRAL);
+      return;
+    }
+    addPointAt(hh, ss);
   }
 
   // While Pick is armed the extension holds the canvas's pick-drag tool: core
@@ -497,33 +636,48 @@ export function activate(api) {
   }
 
   // ---- panel ----
+
+  // The slot placed by each of the wheel's last two presses (-1 for a press that
+  // landed on a point). A double-click is two presses: it removes a point only if
+  // the point was there before the first, so a double-click on empty wheel keeps
+  // the point its first press put down instead of adding and removing it.
+  const wheelPresses = { previous: -1, last: -1 };
+
   function ColorEditorPanel() {
     const paramBag = useDevelopStore((s) => s.paramBag);
     const { selected, picking } = usePicker();
+    useWhenFullSetting();
     const canvasRef = React.useRef(null);
     const wrapRef = React.useRef(null);
     const dragRef = React.useRef(null);
-    const SIZE = 188; // CSS size; the canvas backing store is SIZE × dpr for crispness
+    // The wheel's widest size; it shrinks with a narrower panel. The canvas
+    // backing store is SIZE × dpr for crispness.
+    const SIZE = 188;
     const dpr = Math.min((typeof window !== "undefined" && window.devicePixelRatio) || 1, 3);
     const PIX = Math.round(SIZE * dpr);
 
     React.useEffect(() => {
-      if (canvasRef.current) drawWheel(canvasRef.current, PIX);
+      if (canvasRef.current) drawWheel(canvasRef.current, PIX, PIX / SIZE);
     }, [PIX]);
 
     const active = [];
     for (let i = 0; i < MAX_POINTS; i++) {
-      if (readB(paramBag, i)[3] >= 0.5) active.push(i);
+      if (isActive(paramBag, i)) active.push(i);
     }
-    const sel = active.includes(selected) ? selected : (active.length ? active[0] : -1);
+    const sel = isActive(paramBag, selected) ? selected : (active.length ? active[0] : -1);
 
-    // Layout position (px, relative to the wheel box) of a point slot.
-    const posOf = (i) => wheelMarkerPos(readA(paramBag, i), SIZE);
+    // The wheel box's layout size: offsetWidth leaves out the interface-scale
+    // zoom that getBoundingClientRect carries.
+    const boxSize = () => wrapRef.current.offsetWidth || SIZE;
 
-    // Slot of the point under the pointer, or -1.
-    const pointAt = (e) => hitWheelPoint(
-      active.map((i) => ({ slot: i, a: readA(paramBag, i) })),
-      wrapRef.current.getBoundingClientRect(), SIZE, e.clientX, e.clientY);
+    // Reads the store, not this render's bag: the second press of a double-click
+    // can land before the first press's point has rendered.
+    const pointAt = (e) => {
+      const bag = useDevelopStore.getState().paramBag;
+      const points = [];
+      for (let i = 0; i < MAX_POINTS; i++) if (isActive(bag, i)) points.push({ slot: i, a: readA(bag, i) });
+      return hitWheelPoint(points, wrapRef.current.getBoundingClientRect(), boxSize(), e.clientX, e.clientY);
+    };
 
     // Pointer -> (hueTurns, sat). getBoundingClientRect (not offsetX/Y) so it
     // survives Windows display scaling and the interface-scale zoom.
@@ -532,7 +686,7 @@ export function activate(api) {
       const r0 = rect.width / 2;
       const dx = (clientX - rect.left - r0) / r0;
       const dy = (clientY - rect.top - r0) / r0;
-      let ang = Math.atan2(-dy, dx);
+      let ang = Math.atan2(dy, dx);
       if (ang < 0) ang += TWO_PI;
       return { hue: ang / TWO_PI, sat: Math.min(Math.hypot(dx, dy), 1) };
     };
@@ -540,141 +694,141 @@ export function activate(api) {
     const onWheelDown = (e) => {
       e.preventDefault();
       e.currentTarget.setPointerCapture(e.pointerId);
-      // Hit-test existing points first.
-      let hit = pointAt(e);
-      if (hit === -1) {
-        // Add a new point in the first free slot.
-        let free = -1;
-        for (let i = 0; i < MAX_POINTS; i++) if (readB(paramBag, i)[3] < 0.5) { free = i; break; }
-        if (free === -1) return; // all slots used
-        const { hue, sat } = pointToHS(e.clientX, e.clientY);
-        // New points adopt the user's preferred selection style (Preferences).
-        const range = (api.settings.get("defaultRange", DEFAULT_RANGE) / 100) * 1.5;
-        const soft = api.settings.get("defaultSmooth", DEFAULT_SMOOTH) / 100;
-        writeSlots({ [KA(free)]: [hue, sat, range, soft], [KB(free)]: [0, 0, 0, 1] });
-        hit = free;
+      wheelPresses.previous = wheelPresses.last;
+      wheelPresses.last = -1;
+      const hit = pointAt(e);
+      if (hit !== -1) {
+        ui.set({ selected: hit });
+        dragRef.current = { slot: hit, label: null };
+        return;
       }
-      ui.set({ selected: hit });
-      dragRef.current = hit;
+      const { hue, sat } = pointToHS(e.clientX, e.clientY);
+      const placed = placePoint(hue, sat);
+      if (!placed) return;
+      wheelPresses.last = placed.slot;
+      dragRef.current = placed;
+      endPickIfBlocked();
     };
 
     const onWheelMove = (e) => {
-      if (dragRef.current == null) return;
-      const i = dragRef.current;
+      const drag = dragRef.current;
+      if (drag == null) return;
       const { hue, sat } = pointToHS(e.clientX, e.clientY);
-      const a = readA(paramBag, i);
-      writeSlots({ [KA(i)]: [hue, sat, a[2], a[3]] });
+      const a = readA(useDevelopStore.getState().paramBag, drag.slot);
+      writeSlots({ [KA(drag.slot)]: [hue, sat, a[2], a[3]] });
+      if (!drag.label) drag.label = "Move colour point";
     };
 
     const onWheelUp = () => {
-      if (dragRef.current == null) return;
+      const drag = dragRef.current;
+      if (drag == null) return;
       dragRef.current = null;
-      commit();
+      if (drag.label) commit(drag.label);
     };
 
     // Double-click a point to remove it (no Remove button — matches the canvas
     // "double-click to delete" convention).
     const onWheelDoubleClick = (e) => {
       const i = pointAt(e);
-      if (i === -1) return;
-      dragRef.current = null; // cancel any pending drag on the removed slot
+      if (i === -1 || i === wheelPresses.previous) return;
+      dragRef.current = null;
       writeSlots({ [KA(i)]: ZERO4, [KB(i)]: ZERO4 });
-      commit();
+      commit("Remove colour point");
       ui.set({ selected: -1 });
     };
 
-    // Slider helpers for the selected point.
     const a = sel >= 0 ? readA(paramBag, sel) : ZERO4;
     const b = sel >= 0 ? readB(paramBag, sel) : ZERO4;
     const setA = (idx, val) => { const na = a.slice(); na[idx] = val; writeSlots({ [KA(sel)]: na }); };
     const setB = (idx, val) => { const nb = b.slice(); nb[idx] = val; writeSlots({ [KB(sel)]: nb }); };
 
-    // Selected point reads boldly: bigger, a solid white ring, and a white glow
-    // halo over a dark outline so it stands out against any wheel colour.
+    // Colour Grading's puck: a white ring around rgba(0,0,0,0.6) over white, an
+    // even grey over every hue. The selected one adds a white halo outside a dark gap.
     const markers = active.map((i) => {
-      const p = posOf(i);
+      const p = wheelMarkerPos(readA(paramBag, i), 100);
       const isSel = i === sel;
-      const sz = isSel ? 18 : 12;
       return h("div", {
         key: i,
         style: {
-          position: "absolute", left: p.x + "px", top: p.y + "px",
-          width: sz + "px", height: sz + "px",
-          marginLeft: -sz / 2 + "px", marginTop: -sz / 2 + "px",
-          borderRadius: "50%", boxSizing: "border-box", background: "transparent",
-          border: isSel ? "3px solid #fff" : "2px solid rgba(255,255,255,0.85)",
-          boxShadow: isSel
-            ? "0 0 0 2px rgba(0,0,0,0.75), 0 0 9px 2px rgba(255,255,255,0.85)"
-            : "0 0 0 1.5px rgba(0,0,0,0.6)",
+          position: "absolute", left: p.x + "%", top: p.y + "%",
+          width: "10px", height: "10px", marginLeft: "-5px", marginTop: "-5px",
+          borderRadius: "50%", boxSizing: "border-box",
+          background: "rgb(102, 102, 102)", border: "2px solid #fff",
+          boxShadow: isSel ? "0 0 0 1.5px rgba(0,0,0,0.6), 0 0 0 3px #fff" : "none",
           pointerEvents: "none",
           zIndex: isSel ? 2 : 1,
         },
       });
     });
 
-    const { tokens } = api.ui;
-    const label = (t) => h("div", {
-      style: { fontSize: "10px", textTransform: "uppercase", letterSpacing: "0.05em",
-        color: tokens.textMuted, margin: "6px 0 2px" } }, t);
-
+    const full = active.length >= MAX_POINTS;
+    const blocked = pickBlocked(paramBag);
     const wheel = h("div", {
+      key: "wheel",
       ref: wrapRef,
+      title: !full
+        ? "Click to add a colour point, drag one to move it, double-click one to remove it"
+        : blocked
+          ? `All ${MAX_POINTS} points are in use. Double-click one to remove it`
+          : `All ${MAX_POINTS} points are in use. Click to move the selected point there, double-click one to remove it`,
       onPointerDown: onWheelDown,
       onPointerMove: onWheelMove,
       onPointerUp: onWheelUp,
       onPointerCancel: onWheelUp,
       onDoubleClick: onWheelDoubleClick,
       style: {
-        position: "relative", width: SIZE + "px", height: SIZE + "px",
-        margin: "2px auto 4px", borderRadius: "50%", cursor: "crosshair",
-        touchAction: "none", boxShadow: `inset 0 0 0 1px ${tokens.border}`,
+        position: "relative", width: "100%", maxWidth: SIZE + "px", aspectRatio: "1 / 1",
+        margin: "0 auto", borderRadius: "50%", cursor: api.cursors.resolve("crosshair"),
+        touchAction: "none",
       },
     }, [
       h("canvas", { key: "cv", ref: canvasRef, width: PIX, height: PIX,
-        style: { width: SIZE + "px", height: SIZE + "px", borderRadius: "50%", display: "block" } }),
+        style: { width: "100%", height: "100%", borderRadius: "50%", display: "block" } }),
       ...markers,
     ]);
 
-    const controls = sel >= 0 ? h("div", { key: "ctrls" }, [
-      h("div", { key: "hd", style: { display: "flex", justifyContent: "space-between",
-        alignItems: "center", marginTop: "4px" } }, [
-        h("span", { key: "t", title: "Double-click a point on the wheel to remove it",
-          style: { fontSize: "11px", color: tokens.textSecondary } },
-          `Point ${active.indexOf(sel) + 1} of ${active.length}`),
-      ]),
-      label("Selection"),
-      h(Slider, { key: "range", label: "Range", value: Math.round((a[2] / 1.5) * 100),
-        min: 5, max: 100, defaultValue: 40, onChange: (v) => setA(2, (v / 100) * 1.5), onCommit: commit }),
-      h(Slider, { key: "soft", label: "Smooth", value: Math.round(a[3] * 100),
-        min: 2, max: 100, defaultValue: 50, onChange: (v) => setA(3, v / 100), onCommit: commit }),
-      label("Adjust"),
-      h(Slider, { key: "hue", label: "Hue", value: Math.round(b[0] * 100),
-        min: -100, max: 100, defaultValue: 0, onChange: (v) => setB(0, v / 100), onCommit: commit }),
-      h(Slider, { key: "sat", label: "Saturation", value: Math.round(b[1] * 100),
-        min: -100, max: 100, defaultValue: 0, onChange: (v) => setB(1, v / 100), onCommit: commit }),
-      h(Slider, { key: "lum", label: "Luminance", value: Math.round(b[2] * 100),
-        min: -100, max: 100, defaultValue: 0, onChange: (v) => setB(2, v / 100), onCommit: commit }),
-    ]) : h("div", { key: "empty", style: { fontSize: "11px", color: tokens.textMuted,
-      textAlign: "center", padding: "6px 4px" } },
-      "Click the wheel to add a colour point, then reshape its hue, saturation and luminance.");
-
-    const countDiv = h("div", { style: { fontSize: "10px", color: tokens.textMuted,
-      textAlign: "center", marginBottom: "2px" } }, `${active.length}/${MAX_POINTS} points`);
-
-    const pickerBar = h("div", { style: { display: "flex", justifyContent: "center", marginBottom: "4px" } },
+    const pickerRow = h(Row, { key: "pick", justify: "center" },
       h(Button, {
         size: "sm",
         active: picking,
+        "aria-pressed": picking,
+        disabled: blocked && !picking,
         onClick: () => ui.set({ picking: !picking }),
-        title: "Pick a colour from the image to drop a selection point (Esc or click again to stop)",
+        title: blocked
+          ? `All ${MAX_POINTS} points are in use. Double-click one on the wheel to remove it`
+          : full
+            ? "Pick a colour from the image to move the selected point there (Esc or click again to stop)"
+            : "Pick a colour from the image to drop a selection point (Esc or click again to stop)",
       }, h(PickerIcon, { size: 11 }), " Pick from image"));
 
-    return h(Panel, { title: "Colour Editor" }, pickerBar, wheel, countDiv, controls);
+    const pointControls = sel >= 0 ? [
+      h(Section, {
+        key: "sel",
+        title: "Selection",
+        right: h("span", { title: "Double-click a point on the wheel to remove it" },
+          h(Badge, null, `${active.indexOf(sel) + 1} of ${active.length}`)),
+      }, h(Stack, { gap: 2 }, [
+        h(Slider, { key: "range", label: "Range", value: Math.round((a[2] / 1.5) * 100),
+          min: 5, max: 100, defaultValue: 40, onChange: (v) => setA(2, (v / 100) * 1.5), onCommit: () => commit("Colour point range") }),
+        h(Slider, { key: "soft", label: "Smoothness", value: Math.round(a[3] * 100),
+          min: 2, max: 100, defaultValue: 50, onChange: (v) => setA(3, v / 100), onCommit: () => commit("Colour point smoothness") }),
+      ])),
+      h(Section, { key: "adj", title: "Adjust" }, h(Stack, { gap: 2 }, [
+        h(Slider, { key: "hue", label: "Hue", value: Math.round(b[0] * 100),
+          min: -100, max: 100, defaultValue: 0, onChange: (v) => setB(0, v / 100), onCommit: () => commit("Colour point hue") }),
+        h(Slider, { key: "sat", label: "Saturation", value: Math.round(b[1] * 100),
+          min: -100, max: 100, defaultValue: 0, onChange: (v) => setB(1, v / 100), onCommit: () => commit("Colour point saturation") }),
+        h(Slider, { key: "lum", label: "Luminance", value: Math.round(b[2] * 100),
+          min: -100, max: 100, defaultValue: 0, onChange: (v) => setB(2, v / 100), onCommit: () => commit("Colour point luminance") }),
+      ])),
+    ] : [];
+
+    return h(Panel, { title: NAME }, h(Stack, { gap: 4 }, [pickerRow, wheel, ...pointControls]));
   }
 
   api.registerPanel({
     id: PANEL_ID,
-    title: "Colour Editor",
+    title: NAME,
     component: ColorEditorPanel,
     defaultDock: { module: "develop", direction: "right", order: 12, width: 280, height: 360 },
     onReset: clearAll,
@@ -693,4 +847,6 @@ export function deactivate() {
   if (_retimer) { clearTimeout(_retimer); _retimer = null; }
   if (_settingsUnsub) { _settingsUnsub(); _settingsUnsub = null; }
   if (_pickUnsub) { _pickUnsub(); _pickUnsub = null; }
+  for (const id of _pickTimers) clearTimeout(id);
+  _pickTimers.clear();
 }

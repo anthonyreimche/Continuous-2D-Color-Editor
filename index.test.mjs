@@ -10,9 +10,9 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   activate,
-  canvasPointToUv,
   deactivate,
   drawWheel,
   hitWheelPoint,
@@ -39,20 +39,20 @@ function underZoom(zoom, size = SIZE) {
 // Saved points as the panel reads them: A = (hueTurns, sat, range, soft).
 const POINTS = [
   { slot: 0, a: [0.0, 0.9, 0.6, 0.5] },
-  { slot: 3, a: [0.25, 0.5, 0.6, 0.5] },
-  { slot: 6, a: [0.6, 0.8, 0.6, 0.5] },
+  { slot: 3, a: [0.75, 0.5, 0.6, 0.5] },
+  { slot: 6, a: [0.4, 0.8, 0.6, 0.5] },
 ];
 
 // ---------------------------------------------------------------------------
 // Hit-test geometry
 // ---------------------------------------------------------------------------
 
-test("wheelMarkerPos puts hue anticlockwise from the right and saturation along the radius", () => {
+test("wheelMarkerPos puts hue clockwise from the right, as Colour Grading's wheels do, and saturation along the radius", () => {
   const cases = [
     [[0, 1], { x: 188, y: 94 }],
-    [[0.25, 1], { x: 94, y: 0 }],
+    [[0.25, 1], { x: 94, y: 188 }],
     [[0.5, 0.5], { x: 47, y: 94 }],
-    [[0.75, 1], { x: 94, y: 188 }],
+    [[0.75, 1], { x: 94, y: 0 }],
     [[0.3, 0], { x: 94, y: 94 }],
   ];
   for (const [a, want] of cases) {
@@ -123,6 +123,9 @@ function drawnWheel(size) {
   const ctx = {
     createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
     putImageData: (img) => { image = img; },
+    beginPath() {},
+    arc() {},
+    stroke() {},
   };
   drawWheel({ getContext: () => ctx }, size);
   return (x, y) => {
@@ -159,7 +162,10 @@ const KB = (i) => `color2d-editor.color.uCP${i}B`;
 function* walk(node) {
   yield node;
   if (Array.isArray(node)) for (const n of node) yield* walk(n);
-  else if (node && typeof node === "object") yield* walk(node.children);
+  else if (node && typeof node === "object") {
+    if (node.props?.right !== undefined) yield* walk(node.props.right);
+    yield* walk(node.children);
+  }
 }
 const isElement = (n) => n !== null && typeof n === "object" && !Array.isArray(n);
 
@@ -168,64 +174,134 @@ const TOKENS = {
   textSecondary: "T-secondary", white: "T-white",
 };
 
+// The pick stand-in's frame: the orange patch as the photo has it, and as it
+// shows once a point has moved it to yellow.
+const UNEDITED = [224, 124, 47];
+const EDITED = [224, 212, 47];
+const KCOUNT = "color2d-editor.color.uCPCount";
+const AUTO_DISMISS_MS = 6000; // core's notification-store
+
 // Activate the extension against the stand-in API. `saved` lists [hueTurns, sat]
-// points already in the photo's param bag.
-function openEditor(saved = []) {
+// points already in the photo's param bag; `prefs` are the Preferences values.
+function openEditor(saved = [], prefs = {}) {
   const bag = {};
   saved.forEach(([hue, sat], i) => {
     bag[KA(i)] = [hue, sat, 0.6, 0.5];
     bag[KB(i)] = [0, 0, 0, 1];
   });
+  bag[KCOUNT] = saved.length;
   const writes = [];
   const commits = [];
   const state = {
     paramBag: bag,
+    params: { exposure: 0 },
+    previewParams: null,
     setDynParams: (patch) => { writes.push(patch); Object.assign(bag, patch); },
     commitEdit: async (label) => { commits.push(label); },
   };
   const registered = {};
   const pickDrags = [];
+  const samples = [];
+  const notices = [];
+  // What sampleView answers: by default the patch's colour with the caller's
+  // bag merged over the photo's; a test can hand back its own promise.
+  let sampler = (point, paramBag) => {
+    const merged = { ...bag, ...(paramBag ?? {}) };
+    return Promise.resolve((merged[KCOUNT] > 0 ? EDITED : UNEDITED).map((v) => v / 255));
+  };
   const effects = [];
+  const settingListeners = new Set();
+  let rerenders = 0;
   let pickDragHeld = false;
   activate({
     react: {
       createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
       useRef: (current) => ({ current }),
-      useState: (value) => [value, () => {}],
+      useState: (value) => [value, () => { rerenders++; }],
       useEffect: (effect) => { effects.push(effect); },
     },
     develop: {
       setPickDrag: (tool) => { pickDrags.push(tool); },
       usePickDragHeld: () => pickDragHeld,
+      sampleView: (point, paramBag) => {
+        samples.push({ point, paramBag });
+        return sampler(point, paramBag);
+      },
+      captureFrame: () => { throw new Error("the picker samples through sampleView"); },
     },
     components: { Panel: "Panel", Slider: "Slider", PickerIcon: "PickerIcon" },
-    ui: { Button: "Button", tokens: TOKENS },
+    // Core has notify under ui only (3.2.8 and 3.2.9); there is no top-level api.notify.
+    ui: {
+      Button: "Button", Section: "Section", Stack: "Stack", Row: "Row", Badge: "Badge", tokens: TOKENS,
+      // As core's notification store does on 3.2.8 and 3.2.9: an info or success
+      // notice with no progress or action goes AUTO_DISMISS_MS after it was shown
+      // or last updated, and updating one that has gone does nothing.
+      notify: (notice) => {
+        const shown = { tone: "info", ...(typeof notice === "string" ? { message: notice } : notice), open: true };
+        notices.push(shown);
+        let timer = null;
+        const schedule = () => {
+          clearTimeout(timer);
+          const passes = shown.progress == null && shown.action == null && (shown.tone === "info" || shown.tone === "success");
+          if (!passes) return;
+          timer = setTimeout(() => { shown.open = false; }, AUTO_DISMISS_MS);
+          timer?.unref?.();
+        };
+        schedule();
+        return {
+          update: (next) => {
+            if (!shown.open) return;
+            Object.assign(shown, next);
+            schedule();
+          },
+          close: () => { clearTimeout(timer); shown.open = false; },
+        };
+      },
+    },
+    cursors: { labels: {}, resolve: (token) => `cursor:${token}` },
     stores: { useDevelopStore: Object.assign((select) => select(state), { getState: () => state }) },
-    settings: { get: (_key, fallback) => fallback, onChange: () => () => {} },
+    settings: {
+      get: (key, fallback) => (key in prefs ? prefs[key] : fallback),
+      set: (key, value) => {
+        prefs[key] = value;
+        for (const listener of [...settingListeners]) listener(key, value);
+      },
+      onChange: (listener) => { settingListeners.add(listener); return () => settingListeners.delete(listener); },
+    },
     registerProcessingStage: (stage) => { registered.stage = stage; },
     registerSettings: (settings) => { registered.settings = settings; },
     registerPanel: (panel) => { registered.panel = panel; },
     registerSlot: (slot) => { registered.slot = slot; },
   });
 
-  // Render the panel once with the wheel box placed under `zoom`.
-  function render(zoom) {
+  // Render the panel once with the wheel box `size` layout pixels wide, placed
+  // under `zoom`.
+  function render(zoom, size = SIZE) {
     const tree = registered.panel.component();
     const wheel = [...walk(tree)].filter(isElement).find((n) => n.props.onDoubleClick);
-    const { rect, pointerAt } = underZoom(zoom, parseFloat(wheel.props.style.width));
-    wheel.props.ref.current = { getBoundingClientRect: () => rect };
+    const { rect, pointerAt } = underZoom(zoom, size);
+    wheel.props.ref.current = { getBoundingClientRect: () => rect, offsetWidth: size };
+    const pointer = (clientX, clientY, extra = {}) => ({
+      button: 0, pointerId: 1, clientX, clientY,
+      preventDefault() {}, currentTarget: { setPointerCapture() {} }, ...extra,
+    });
     return {
-      size: parseFloat(wheel.props.style.width),
+      size,
+      wheel,
       pointerAt,
-      // Layout position of each drawn marker, in slot order.
+      // Layout position of each drawn marker, in slot order. Markers sit at a
+      // percentage of the box, so the wheel can shrink with the panel.
       markers: [...walk(wheel.children)]
         .filter((n) => isElement(n) && n.type === "div")
-        .map((m) => ({ x: parseFloat(m.props.style.left), y: parseFloat(m.props.style.top) })),
+        .map((m) => ({
+          x: (parseFloat(m.props.style.left) / 100) * size,
+          y: (parseFloat(m.props.style.top) / 100) * size,
+          style: m.props.style,
+        })),
       texts: [...walk(tree)].filter((n) => typeof n === "string"),
-      press: ([clientX, clientY]) => wheel.props.onPointerDown({
-        button: 0, pointerId: 1, clientX, clientY,
-        preventDefault() {}, currentTarget: { setPointerCapture() {} },
-      }),
+      press: ([clientX, clientY]) => wheel.props.onPointerDown(pointer(clientX, clientY)),
+      move: ([clientX, clientY]) => wheel.props.onPointerMove(pointer(clientX, clientY)),
+      release: ([clientX, clientY]) => wheel.props.onPointerUp(pointer(clientX, clientY)),
       doubleClick: ([clientX, clientY]) => wheel.props.onDoubleClick({ clientX, clientY }),
     };
   }
@@ -237,20 +313,46 @@ function openEditor(saved = []) {
     for (const effect of effects.splice(0)) effect();
   }
 
+  // The panel mounted: rendered once with its effects run, as React would.
+  function mountPanel() {
+    effects.length = 0;
+    registered.panel.component();
+    const cleanups = effects.splice(0).map((effect) => effect());
+    return () => cleanups.forEach((cleanup) => typeof cleanup === "function" && cleanup());
+  }
+
+  const pickButton = () =>
+    [...walk(registered.panel.component())].filter(isElement).find((n) => n.type === "Button");
+
   // The Pick button, pressed.
-  const pressPick = () => {
-    const button = [...walk(registered.panel.component())].filter(isElement).find((n) => n.type === "Button");
-    button.props.onClick();
-  };
+  const pressPick = () => pickButton().props.onClick();
+
+  // A click on the photo while Pick is armed, through the held pick-drag tool,
+  // once its sample has landed. setImmediate, so mocked timers don't hold it.
+  async function pickOnImage(point = { x: 1, y: 1 }) {
+    pickDrags.at(-1).onPress(point);
+    await settle();
+  }
 
   return {
-    bag, writes, commits, registered, render, pickDrags, pressPick, renderWatch,
+    bag, writes, commits, samples, notices, registered, render, pickDrags, pressPick, pickButton, pickOnImage,
+    renderWatch, mountPanel, prefs,
+    rerenders: () => rerenders,
+    setPref: (key, value) => {
+      prefs[key] = value;
+      for (const listener of [...settingListeners]) listener(key, value);
+    },
     holdPickDrag: (held) => { pickDragHeld = held; },
+    sampleWith: (next) => { sampler = next; },
     close: () => deactivate(),
   };
 }
 
-const SAVED = [[0.0, 0.9], [0.25, 0.5], [0.6, 0.8]];
+async function settle() {
+  for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+}
+
+const SAVED = [[0.0, 0.9], [0.75, 0.5], [0.4, 0.8]];
 
 for (const zoom of ZOOMS) {
   test(`pressing a point selects it and adds no second one at zoom ${zoom}`, () => {
@@ -259,7 +361,7 @@ for (const zoom of ZOOMS) {
     assert.equal(view.markers.length, 3);
     view.press(view.pointerAt(view.markers[1]));
     assert.equal(editor.writes.length, 0, "a press on a marker must not add a point");
-    assert.ok(editor.render(zoom).texts.includes("Point 2 of 3"), "the pressed point is selected");
+    assert.ok(editor.render(zoom).texts.includes("2 of 3"), "the pressed point is selected");
     editor.close();
   });
 
@@ -306,7 +408,7 @@ test("activate registers the stage, settings, panel and picker watch slot the ap
   assert.equal(stage.phase, "display-adjust");
   const keys = Array.from({ length: 8 }, (_, i) => [`uCP${i}A`, `uCP${i}B`]).flat().concat("uCPCount");
   assert.deepEqual(stage.uniforms.map((u) => u.key), keys);
-  assert.equal(typeof settings.title, "string");
+  assert.ok(Array.isArray(settings.fields));
   assert.equal(panel.id, "color2d-editor.panel");
   assert.equal(slot.slot, "develop-canvas-overlay");
   assert.equal(typeof deactivate, "function");
@@ -340,13 +442,6 @@ test("colours no point moves pass through before any clip", () => {
 // ---------------------------------------------------------------------------
 // The on-image eyedropper: core's pick-drag tool
 // ---------------------------------------------------------------------------
-
-test("canvasPointToUv maps a canvas point on the captured frame to 0..1", () => {
-  assert.deepEqual(canvasPointToUv({ x: 400, y: 150 }, 800, 600), { x: 0.5, y: 0.25 });
-  assert.equal(canvasPointToUv({ x: 900, y: 150 }, 800, 600), null);
-  assert.equal(canvasPointToUv({ x: -1, y: 150 }, 800, 600), null);
-  assert.equal(canvasPointToUv({ x: 0, y: 0 }, 1, 1), null);
-});
 
 test("Pick holds the canvas's pick-drag tool and lets it go when pressed again", () => {
   const editor = openEditor();
@@ -401,8 +496,634 @@ test("the panel takes its colours from the ui tokens and keeps no hint line", ()
   const editor = openEditor(SAVED);
   const tree = [...walk(editor.registered.panel.component())].filter(isElement);
   assert.deepEqual(tree.filter((n) => JSON.stringify(n.props.style ?? {}).includes("var(--")), []);
-  assert.ok(tree.some((n) => n.props.style?.color === "T-muted"));
   assert.ok(![...walk(tree)].includes("Double-click to remove"));
   assert.ok(tree.some((n) => /Double-click/.test(n.props.title ?? "")));
+  editor.close();
+});
+
+// ---------------------------------------------------------------------------
+// Panel layout: the kit's Section, Stack and Row, tooltips instead of captions
+// ---------------------------------------------------------------------------
+
+const panelTree = (editor) => [...walk(editor.registered.panel.component())].filter(isElement);
+const wheelOf = (tree) => tree.find((n) => n.props.onDoubleClick);
+
+test("the stage sleeps while no point is active", () => {
+  const editor = openEditor();
+  assert.deepEqual(editor.registered.stage.dormantWhen, { uCPCount: 0 });
+  editor.close();
+});
+
+test("an empty wheel shows no help paragraph and explains itself in its tooltip", () => {
+  const editor = openEditor();
+  const tree = panelTree(editor);
+  const texts = [...walk(editor.registered.panel.component())].filter((n) => typeof n === "string");
+  assert.ok(!texts.some((t) => /Click the wheel/.test(t)), "no help paragraph");
+  assert.equal(wheelOf(tree).props.title,
+    "Click to add a colour point, drag one to move it, double-click one to remove it");
+  editor.close();
+});
+
+test("a full wheel says so in its tooltip", () => {
+  const editor = openEditor(Array.from({ length: 8 }, (_, i) => [i / 8, 0.7]));
+  assert.equal(wheelOf(panelTree(editor)).props.title,
+    "All 8 points are in use. Double-click one to remove it");
+  editor.close();
+});
+
+test("the panel shows no point-count caption", () => {
+  const editor = openEditor(SAVED);
+  const texts = [...walk(editor.registered.panel.component())].filter((n) => typeof n === "string");
+  assert.ok(!texts.some((t) => /points$/.test(t)));
+  editor.close();
+});
+
+test("the selected point's sliders sit in kit Sections over Stack gap 2, under an outer Stack gap 4", () => {
+  const editor = openEditor(SAVED);
+  const panel = editor.registered.panel.component();
+  const outer = panel.children[0];
+  assert.equal(outer.type, "Stack");
+  assert.equal(outer.props.gap, 4);
+  const tree = panelTree(editor);
+  const sections = tree.filter((n) => n.type === "Section");
+  assert.deepEqual(sections.map((n) => n.props.title), ["Selection", "Adjust"]);
+  const sliderKeys = sections.map((sec) => {
+    const [stack] = sec.children;
+    assert.equal(stack.type, "Stack");
+    assert.equal(stack.props.gap, 2);
+    return [...walk(stack.children)].filter((n) => isElement(n) && n.type === "Slider").map((n) => n.key ?? n.props.key);
+  });
+  assert.deepEqual(sliderKeys, [["range", "soft"], ["hue", "sat", "lum"]]);
+  const right = sections[0].props.right;
+  assert.match(right.props.title, /Double-click/);
+  assert.ok([...walk(right)].some((n) => isElement(n) && n.type === "Badge"));
+  assert.ok(tree.some((n) => n.type === "Row" && [...walk(n.children)].some((c) => isElement(c) && c.type === "Button")));
+  editor.close();
+});
+
+test("an empty wheel shows no Sections", () => {
+  const editor = openEditor();
+  assert.deepEqual(panelTree(editor).filter((n) => n.type === "Section"), []);
+  editor.close();
+});
+
+test("the panel sets no inline type", () => {
+  const editor = openEditor(SAVED);
+  const tree = panelTree(editor);
+  assert.deepEqual(tree.filter((n) => n.props.style?.fontSize !== undefined || n.props.style?.fontFamily !== undefined), []);
+  editor.close();
+});
+
+test("the wheel takes core's crosshair cursor token", () => {
+  const editor = openEditor(SAVED);
+  assert.equal(wheelOf(panelTree(editor)).props.style.cursor, "cursor:crosshair");
+  editor.close();
+});
+
+// ---------------------------------------------------------------------------
+// Real-app findings, 2026-11-30
+// ---------------------------------------------------------------------------
+
+const MANIFEST = JSON.parse(readFileSync(new URL("./safelight.json", import.meta.url), "utf8"));
+const hueOf = (rgb) => rgb2hsl(...rgb.map((v) => v / 255))[0];
+const activeSlots = (bag) => Array.from({ length: 8 }, (_, i) => i).filter((i) => (bag[KB(i)] ?? [0, 0, 0, 0])[3] >= 0.5);
+const sliderOf = (editor, key) => panelTree(editor).find((n) => n.type === "Slider" && n.props.key === key);
+
+test("Pick from image samples the photo without this extension's own points", async () => {
+  // Point A has moved the orange patch to yellow; picking the patch again must
+  // land on its own orange, the colour the stage selects on.
+  const editor = openEditor([[hueOf(UNEDITED), 0.75]]);
+  editor.bag[KB(0)] = [1, 0, 0, 1];
+  editor.pressPick();
+  await editor.pickOnImage({ x: 12, y: 34 });
+  assert.equal(editor.samples.length, 1, "core's sampleView reads the pick");
+  assert.deepEqual(editor.samples[0].point, { x: 12, y: 34 });
+  assert.equal(editor.samples[0].paramBag?.[KCOUNT], 0, "the sample leaves this stage out");
+  assert.deepEqual(activeSlots(editor.bag), [0, 1]);
+  near(editor.bag[KA(1)][0], hueOf(UNEDITED), 1e-6, "the new point's hue");
+  editor.close();
+});
+
+test("Luminance strength stops at 100, so Luminance -100 never drives the gain below zero", () => {
+  const field = (editor) => editor.registered.settings.fields.find((f) => f.key === "lumStrength");
+  const gainOf = (editor) => {
+    const m = editor.registered.stage.helpers.match(/rgb \*= max\(1\.0 \+ lumAdj \* ([\d.]+), 0\.0\)/);
+    assert.ok(m, "the luminance gain is floored at zero");
+    return parseFloat(m[1]);
+  };
+  const plain = openEditor();
+  assert.ok(field(plain).max <= 100, `max ${field(plain).max}`);
+  near(gainOf(plain), 0.6, 1e-9, "default gain");
+  plain.close();
+  const saved = openEditor([], { lumStrength: 150 }); // saved before the cap
+  assert.ok(1 - gainOf(saved) >= 0, `gain ${gainOf(saved)} turns -100 negative`);
+  saved.close();
+});
+
+test("a full wheel adds nothing by default, from the wheel or from the image", async () => {
+  const editor = openEditor(Array.from({ length: 8 }, (_, i) => [i / 8, 0.7]));
+  const view = editor.render(1);
+  view.press(view.pointerAt(view.markers[7]));
+  view.release(view.pointerAt(view.markers[7]));
+  const before = JSON.stringify(editor.bag);
+  view.press(view.pointerAt({ x: 94, y: 94 }));
+  view.release(view.pointerAt({ x: 94, y: 94 }));
+  const pick = editor.pickButton();
+  assert.equal(pick.props.disabled, true, "Pick is off while every point is used");
+  assert.match(pick.props.title, /All 8 points are in use/);
+  editor.pressPick();
+  if (editor.pickDrags.at(-1)) await editor.pickOnImage();
+  assert.equal(JSON.stringify(editor.bag), before, "nothing moved");
+  assert.deepEqual(editor.commits, [], "no undo step");
+  editor.close();
+});
+
+test("the full-wheel preference moves the selected point, from the wheel and from the image alike", async () => {
+  const editor = openEditor(Array.from({ length: 8 }, (_, i) => [i / 8, 0.7]), { whenFull: "retarget" });
+  const field = editor.registered.settings.fields.find((f) => f.key === "whenFull");
+  assert.equal(field.type, "select");
+  assert.equal(field.default, "ignore");
+  const view = editor.render(1);
+  view.press(view.pointerAt(view.markers[7]));
+  view.release(view.pointerAt(view.markers[7]));
+  const spot = { x: 60, y: 160 };
+  view.press(view.pointerAt(spot));
+  view.release(view.pointerAt(spot));
+  const placed = wheelMarkerPos(editor.bag[KA(7)], SIZE);
+  near(placed.x, spot.x, 1e-6, "wheel: marker x");
+  near(placed.y, spot.y, 1e-6, "wheel: marker y");
+  assert.equal(activeSlots(editor.bag).length, 8);
+  assert.equal(editor.commits.length, 1, "one step for the wheel move");
+  assert.notEqual(editor.pickButton().props.disabled, true);
+  editor.pressPick();
+  await editor.pickOnImage();
+  near(editor.bag[KA(7)][0], hueOf(UNEDITED), 1e-6, "image: the selected point takes the picked hue");
+  assert.equal(editor.commits.length, 2, "one step for the pick");
+  editor.close();
+});
+
+test("picking the last free point ends the pick when the wheel then adds nothing", async () => {
+  const editor = openEditor(Array.from({ length: 7 }, (_, i) => [i / 8, 0.7]));
+  editor.pressPick();
+  await editor.pickOnImage();
+  assert.equal(activeSlots(editor.bag).length, 8);
+  assert.equal(editor.pickDrags.at(-1), null, "the pick-drag tool is let go");
+  editor.close();
+});
+
+for (const zoom of ZOOMS) {
+  test(`double-clicking empty wheel leaves one new point and one undo step at zoom ${zoom}`, () => {
+    const editor = openEditor([[0.0, 0.9]]);
+    const view = editor.render(zoom);
+    const at = view.pointerAt({ x: 60, y: 160 });
+    view.press(at); view.release(at);
+    view.press(at); view.release(at);
+    view.doubleClick(at);
+    assert.deepEqual(activeSlots(editor.bag), [0, 1], "the new point stays");
+    assert.equal(editor.commits.length, 1, "only the add is a step");
+    editor.close();
+  });
+}
+
+test("pressing a point and letting go without moving it makes no undo step", () => {
+  const editor = openEditor(SAVED);
+  const view = editor.render(1);
+  const at = view.pointerAt(view.markers[1]);
+  view.press(at); view.release(at);
+  assert.deepEqual(editor.commits, []);
+  editor.close();
+});
+
+test("the wheel shrinks with a narrow panel instead of overflowing it", () => {
+  const editor = openEditor(SAVED);
+  const { style } = editor.render(1).wheel.props;
+  assert.equal(style.width, "100%");
+  assert.equal(style.maxWidth, `${SIZE}px`);
+  assert.equal(style.aspectRatio, "1 / 1");
+  for (const zoom of ZOOMS) {
+    const view = editor.render(zoom, 150);
+    for (const [i, m] of view.markers.entries()) {
+      const want = wheelMarkerPos([SAVED[i][0], SAVED[i][1]], 150);
+      near(m.x, want.x, 1e-6, `marker ${i} x at 150px`);
+      near(m.y, want.y, 1e-6, `marker ${i} y at 150px`);
+    }
+    view.press(view.pointerAt(view.markers[2]));
+    assert.ok(editor.render(zoom, 150).texts.includes("3 of 3"), `the pressed point is selected at zoom ${zoom}`);
+  }
+  editor.close();
+});
+
+test("a 150px wheel drops a point under the pointer", () => {
+  const editor = openEditor([[0.0, 0.9]]);
+  const view = editor.render(1.2, 150);
+  const spot = { x: 40, y: 120 };
+  view.press(view.pointerAt(spot));
+  const placed = wheelMarkerPos(editor.bag[KA(1)], 150);
+  near(placed.x, spot.x, 1e-6, "marker x");
+  near(placed.y, spot.y, 1e-6, "marker y");
+  editor.close();
+});
+
+test("points are Colour Grading's puck: a white ring around an even grey centre", () => {
+  // Colour Grading fills rgba(0,0,0,0.6) over an opaque white disc, so the
+  // centre is the same grey over every hue.
+  const editor = openEditor(SAVED);
+  const view = editor.render(1);
+  for (const { style } of view.markers) {
+    assert.equal(style.width, "10px");
+    assert.equal(style.height, "10px");
+    assert.equal(style.border, "2px solid #fff");
+    assert.equal(style.background, "rgb(102, 102, 102)");
+  }
+  editor.close();
+});
+
+test("the wheel has Colour Grading's rgba(0,0,0,0.4) rim stroke, one layout pixel wide", () => {
+  for (const dpr of [1, 2]) {
+    const strokes = [];
+    let arc = null;
+    const ctx = {
+      createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+      putImageData() {},
+      beginPath() {},
+      arc: (...args) => { arc = args; },
+      stroke() { strokes.push({ style: this.strokeStyle, width: this.lineWidth, arc }); },
+    };
+    const size = 40 * dpr;
+    drawWheel({ getContext: () => ctx }, size, dpr);
+    assert.equal(strokes.length, 1, `one rim stroke at dpr ${dpr}`);
+    assert.equal(strokes[0].style, "rgba(0,0,0,0.4)");
+    assert.equal(strokes[0].width, dpr);
+    const [cx, cy, r] = strokes[0].arc;
+    assert.equal(cx, size / 2);
+    assert.equal(cy, size / 2);
+    near(r + dpr / 2, size / 2, 1e-9, `the stroke sits inside the rim at dpr ${dpr}`);
+  }
+});
+
+test("the wheel's rim is drawn on the wheel, not an inset ring hidden under the canvas", () => {
+  const editor = openEditor(SAVED);
+  assert.equal(editor.render(1).wheel.props.style.boxShadow, undefined);
+  editor.close();
+});
+
+test("yellow sits lower right and blue upper left, as on Colour Grading's wheels", () => {
+  const yellow = wheelMarkerPos([1 / 6, 1], SIZE);
+  const blue = wheelMarkerPos([2 / 3, 1], SIZE);
+  assert.ok(yellow.x > 94 && yellow.y > 94, "yellow lower right");
+  assert.ok(blue.x < 94 && blue.y < 94, "blue upper left");
+});
+
+test("the extension goes by its manifest name everywhere", () => {
+  const name = MANIFEST.name;
+  const editor = openEditor(SAVED);
+  const { panel, settings, stage } = editor.registered;
+  assert.equal(panel.title, name);
+  assert.equal(panel.component().props.title, name);
+  // Core titles a section with no title by the extension's id, not its name.
+  assert.equal(settings.title, name);
+  assert.equal(stage.name, name);
+  editor.close();
+});
+
+test("each history step names what changed", () => {
+  const name = MANIFEST.name;
+  const editor = openEditor([[0.0, 0.9]]);
+  const view = editor.render(1);
+  const empty = view.pointerAt({ x: 60, y: 160 });
+  view.press(empty); view.release(empty);
+  const placed = view.pointerAt(wheelMarkerPos(editor.bag[KA(1)], SIZE));
+  view.press(placed); view.move(view.pointerAt({ x: 70, y: 150 })); view.release(placed);
+  for (const key of ["range", "soft", "hue", "sat", "lum"]) sliderOf(editor, key).props.onCommit();
+  const moved = view.pointerAt(wheelMarkerPos(editor.bag[KA(1)], SIZE));
+  view.press(moved); view.release(moved);
+  view.press(moved); view.release(moved);
+  view.doubleClick(moved);
+  // The History rail truncates a step past about 30 characters, so the action
+  // leads and the tool is named in each step's tooltip.
+  assert.deepEqual(editor.commits, [
+    "Add colour point",
+    "Move colour point",
+    "Colour point range",
+    "Colour point smoothness",
+    "Colour point hue",
+    "Colour point saturation",
+    "Colour point luminance",
+    "Remove colour point",
+  ]);
+  editor.registered.panel.onReset();
+  assert.equal(editor.commits.at(-1), "Reset colour points");
+  for (const label of editor.commits) assert.ok(label.length <= 24, `${label} fits the History rail`);
+  editor.close();
+});
+
+test("the stage's values have names for History's step tooltips", () => {
+  const editor = openEditor();
+  const labels = Object.fromEntries(editor.registered.stage.uniforms.map((u) => [u.key, u.label]));
+  assert.equal(labels.uCP0A, "Point 1 selection");
+  assert.equal(labels.uCP0B, "Point 1 adjustment");
+  assert.equal(labels.uCP7A, "Point 8 selection");
+  assert.equal(labels.uCP7B, "Point 8 adjustment");
+  assert.equal(labels.uCPCount, "Points");
+  editor.close();
+});
+
+test("Reset on a never-edited photo writes nothing and adds no step", () => {
+  const editor = openEditor();
+  delete editor.bag[KCOUNT];
+  editor.registered.panel.onReset();
+  assert.deepEqual(editor.writes, []);
+  assert.deepEqual(editor.commits, []);
+  editor.close();
+});
+
+test("Reset clears the saved points and only the keys the photo holds", () => {
+  const editor = openEditor(SAVED);
+  editor.registered.panel.onReset();
+  assert.equal(editor.writes.length, 1);
+  const written = Object.keys(editor.writes[0]).sort();
+  assert.deepEqual(written, [KA(0), KA(1), KA(2), KB(0), KB(1), KB(2), KCOUNT].sort());
+  assert.deepEqual(activeSlots(editor.bag), []);
+  assert.equal(editor.bag[KCOUNT], 0);
+  assert.deepEqual(editor.commits, ["Reset colour points"]);
+  editor.close();
+});
+
+test("changing 'When all points are used' re-renders the panel", () => {
+  const editor = openEditor(Array.from({ length: 8 }, (_, i) => [i / 8, 0.7]));
+  const unmount = editor.mountPanel();
+  assert.equal(editor.pickButton().props.disabled, true);
+  const before = editor.rerenders();
+  editor.setPref("whenFull", "retarget");
+  assert.ok(editor.rerenders() > before, "the preference change re-renders the panel");
+  assert.equal(editor.pickButton().props.disabled, false);
+  unmount();
+  const unmounted = editor.rerenders();
+  editor.setPref("whenFull", "ignore");
+  assert.equal(editor.rerenders(), unmounted, "an unmounted panel stops listening");
+  editor.close();
+});
+
+test("a Luminance strength saved before the cap is stored back at the cap", () => {
+  const editor = openEditor([], { lumStrength: 150 });
+  assert.equal(editor.prefs.lumStrength, 100);
+  editor.close();
+  const plain = openEditor([], { lumStrength: 80 });
+  assert.equal(plain.prefs.lumStrength, 80);
+  plain.close();
+});
+
+test("Pick from image reports its armed state to assistive tech", () => {
+  const editor = openEditor();
+  assert.equal(editor.pickButton().props["aria-pressed"], false);
+  editor.pressPick();
+  assert.equal(editor.pickButton().props["aria-pressed"], true);
+  editor.close();
+});
+
+// ---------------------------------------------------------------------------
+// Real-app findings, 2026-11-30, round 3: picks during a cold shader build
+// ---------------------------------------------------------------------------
+
+const PICK_SLOW_MS = 1500;
+const PICK_GIVE_UP_MS = 30000;
+
+const versionAtLeast = (version, floor) => {
+  const [a, b] = [version, floor].map((v) => v.split(".").map(Number));
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];
+  return true;
+};
+
+test("the manifest asks for the core that has sampleView and notify", () => {
+  assert.ok(versionAtLeast(MANIFEST.minAppVersion, "3.2.8"), `minAppVersion ${MANIFEST.minAppVersion}`);
+});
+
+test("a pick with no colour to read says so instead of doing nothing", async () => {
+  const editor = openEditor();
+  editor.sampleWith(() => Promise.resolve(null));
+  editor.pressPick();
+  await editor.pickOnImage();
+  assert.deepEqual(activeSlots(editor.bag), []);
+  assert.equal(editor.notices.length, 1, "one notice");
+  assert.match(editor.notices[0].message, /colour/);
+  editor.close();
+});
+
+test("a pick that fails says so instead of doing nothing", async () => {
+  const editor = openEditor();
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    editor.sampleWith(() => Promise.reject(new Error("lost context")));
+    editor.pressPick();
+    await editor.pickOnImage();
+  } finally {
+    console.warn = warn;
+  }
+  assert.deepEqual(activeSlots(editor.bag), []);
+  assert.equal(editor.notices.length, 1);
+  editor.close();
+});
+
+test("a pick on a near-grey spot says why it adds nothing", async () => {
+  const editor = openEditor();
+  editor.sampleWith(() => Promise.resolve([0.5, 0.5, 0.51]));
+  editor.pressPick();
+  await editor.pickOnImage();
+  assert.deepEqual(activeSlots(editor.bag), []);
+  assert.equal(editor.notices.length, 1);
+  assert.match(editor.notices[0].message, /grey/);
+  editor.close();
+});
+
+test("a quick pick lands without a notice", async () => {
+  const editor = openEditor();
+  editor.pressPick();
+  await editor.pickOnImage();
+  assert.deepEqual(activeSlots(editor.bag), [0]);
+  assert.deepEqual(editor.notices, []);
+  editor.close();
+});
+
+test("a slow pick says it is under way, then lands and takes the notice down", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const editor = openEditor();
+  const waiting = [];
+  editor.sampleWith(() => new Promise((resolve) => { waiting.push(resolve); }));
+  editor.pressPick();
+  await editor.pickOnImage();
+  editor.pickDrags.at(-1).onPress({ x: 2, y: 2 }); // a second pick while the first waits
+  await settle();
+  assert.deepEqual(editor.notices, [], "no notice for a pick that may land in a second");
+  t.mock.timers.tick(PICK_SLOW_MS);
+  assert.equal(editor.notices.length, 1, "one notice for every waiting pick");
+  assert.equal(editor.notices[0].open, true);
+  for (const land of waiting) land(UNEDITED.map((v) => v / 255));
+  await settle();
+  assert.deepEqual(activeSlots(editor.bag), [0, 1], "both picks land");
+  assert.equal(editor.notices[0].open, false, "the waiting notice goes once nothing waits");
+  assert.equal(editor.notices.length, 1);
+  editor.close();
+});
+
+test("a pick that never lands gives up and says so, and a late answer adds nothing", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const editor = openEditor();
+  let land;
+  editor.sampleWith(() => new Promise((resolve) => { land = resolve; }));
+  editor.pressPick();
+  await editor.pickOnImage();
+  t.mock.timers.tick(PICK_GIVE_UP_MS);
+  await settle();
+  const warning = editor.notices.find((n) => n.tone === "warning");
+  assert.ok(warning, "a notice that stays until dismissed");
+  assert.match(warning.message, /again/);
+  assert.equal(editor.notices.filter((n) => n.open && n !== warning).length, 0, "the waiting notice is gone");
+  land(UNEDITED.map((v) => v / 255));
+  await settle();
+  assert.deepEqual(activeSlots(editor.bag), [], "a pick that gave up adds nothing later");
+  assert.deepEqual(editor.commits, []);
+  editor.close();
+});
+
+test("Preferences and the panel name Range and Smoothness the same way, in plain hints", () => {
+  const editor = openEditor([[0.0, 0.9]]);
+  const { fields } = editor.registered.settings;
+  const field = (key) => fields.find((f) => f.key === key);
+  assert.equal(sliderOf(editor, "range").props.label, "Range");
+  assert.equal(sliderOf(editor, "soft").props.label, "Smoothness");
+  assert.equal(field("defaultRange").label, "Default range");
+  assert.equal(field("defaultSmooth").label, "Default smoothness");
+  for (const f of fields) {
+    assert.doesNotMatch(f.label, /\bsat\b/, `${f.label} spells out saturation`);
+    assert.doesNotMatch(f.hint ?? "", /—|freshly/, `${f.key} hint is plain`);
+  }
+  editor.close();
+});
+
+// ---------------------------------------------------------------------------
+// Real-app findings, 2026-11-30, round 5: notices that leave a wait untold,
+// stack, or stay silent on a full wheel
+// ---------------------------------------------------------------------------
+
+const openNotices = (editor) => editor.notices.filter((n) => n.open);
+
+// Mocked time in short steps, so a timer set while time moves also fires.
+function advance(t, ms) {
+  for (let left = ms; left > 0; left -= 250) t.mock.timers.tick(Math.min(250, left));
+}
+
+test("the waiting notice stays up for the whole wait, past core's auto-dismiss", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const editor = openEditor();
+  editor.sampleWith(() => new Promise(() => {}));
+  editor.pressPick();
+  await editor.pickOnImage();
+  t.mock.timers.tick(PICK_SLOW_MS);
+  const waiting = editor.notices[0];
+  assert.ok(waiting?.open, "the waiting notice shows");
+  for (let at = PICK_SLOW_MS; at < PICK_GIVE_UP_MS - 500; at += 500) {
+    t.mock.timers.tick(500);
+    assert.equal(waiting.open, true, `still up ${at + 500} ms after the pick`);
+  }
+  assert.equal(editor.notices.length, 1, "kept up in place, not shown again as a new bar");
+  t.mock.timers.tick(500);
+  await settle();
+  assert.equal(waiting.open, false, "taken down when the pick gives up");
+  assert.ok(openNotices(editor).some((n) => n.tone === "warning"));
+  editor.close();
+});
+
+test("a second pick while the first still waits is covered by the same notice", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const editor = openEditor();
+  editor.sampleWith(() => new Promise(() => {}));
+  editor.pressPick();
+  await editor.pickOnImage();
+  advance(t, PICK_SLOW_MS + AUTO_DISMISS_MS + 1000);
+  editor.pickDrags.at(-1).onPress({ x: 2, y: 2 });
+  await settle();
+  advance(t, PICK_SLOW_MS);
+  assert.equal(openNotices(editor).length, 1, "one notice is up for both waiting picks");
+  editor.close();
+});
+
+test("repeated near-grey picks keep a single notice bar", async () => {
+  const editor = openEditor();
+  editor.sampleWith(() => Promise.resolve([0.5, 0.5, 0.51]));
+  editor.pressPick();
+  for (let i = 0; i < 4; i++) await editor.pickOnImage();
+  assert.equal(openNotices(editor).length, 1);
+  assert.match(openNotices(editor)[0].message, /grey/);
+  editor.close();
+});
+
+test("a pick with no colour after a near-grey one replaces its notice", async () => {
+  const editor = openEditor();
+  editor.sampleWith(() => Promise.resolve([0.5, 0.5, 0.51]));
+  editor.pressPick();
+  await editor.pickOnImage();
+  editor.sampleWith(() => Promise.resolve(null));
+  await editor.pickOnImage();
+  assert.equal(openNotices(editor).length, 1);
+  assert.doesNotMatch(openNotices(editor)[0].message, /grey/);
+  editor.close();
+});
+
+test("a pick that lands takes down the previous pick's notice", async () => {
+  const editor = openEditor();
+  editor.sampleWith(() => Promise.resolve([0.5, 0.5, 0.51]));
+  editor.pressPick();
+  await editor.pickOnImage();
+  editor.sampleWith(() => Promise.resolve(UNEDITED.map((v) => v / 255)));
+  await editor.pickOnImage();
+  assert.deepEqual(activeSlots(editor.bag), [0]);
+  assert.deepEqual(openNotices(editor), []);
+  editor.close();
+});
+
+test("filling the wheel by clicking it while Pick is armed ends the pick", () => {
+  const editor = openEditor(Array.from({ length: 7 }, (_, i) => [i / 8, 0.7]));
+  editor.pressPick();
+  assert.ok(editor.pickDrags.at(-1), "armed");
+  const view = editor.render(1);
+  view.press(view.pointerAt({ x: 94, y: 40 }));
+  view.release(view.pointerAt({ x: 94, y: 40 }));
+  assert.equal(activeSlots(editor.bag).length, 8);
+  assert.equal(editor.pickDrags.at(-1), null, "the pick-drag tool is let go");
+  const pick = editor.pickButton();
+  assert.equal(pick.props["aria-pressed"], false);
+  assert.equal(pick.props.disabled, true);
+  editor.close();
+});
+
+test("filling the wheel while Move the selected point is set keeps Pick armed", () => {
+  const editor = openEditor(Array.from({ length: 7 }, (_, i) => [i / 8, 0.7]), { whenFull: "retarget" });
+  editor.pressPick();
+  const view = editor.render(1);
+  view.press(view.pointerAt({ x: 94, y: 40 }));
+  view.release(view.pointerAt({ x: 94, y: 40 }));
+  assert.equal(activeSlots(editor.bag).length, 8);
+  assert.ok(editor.pickDrags.at(-1), "still armed");
+  editor.close();
+});
+
+test("a pick that lands on a wheel filled while it waited says why it adds nothing", async () => {
+  const editor = openEditor(Array.from({ length: 7 }, (_, i) => [i / 8, 0.7]));
+  let land;
+  editor.sampleWith(() => new Promise((resolve) => { land = resolve; }));
+  editor.pressPick();
+  await editor.pickOnImage();
+  const view = editor.render(1);
+  view.press(view.pointerAt({ x: 94, y: 40 }));
+  view.release(view.pointerAt({ x: 94, y: 40 }));
+  const before = JSON.stringify(editor.bag);
+  const steps = editor.commits.length;
+  land(UNEDITED.map((v) => v / 255));
+  await settle();
+  assert.equal(JSON.stringify(editor.bag), before, "nothing moved");
+  assert.equal(editor.commits.length, steps, "no undo step");
+  assert.equal(openNotices(editor).length, 1);
+  assert.match(openNotices(editor)[0].message, /All 8 points are in use/);
   editor.close();
 });

@@ -1,22 +1,31 @@
 # Continuous 2D Colour Editor
 
-A continuous colour editor for [Safelight](https://github.com/anthonyreimche/Safelight) — the Capture One–style alternative to a fixed 8‑band HSL mixer.
+A continuous colour editor for [Safelight](https://github.com/anthonyreimche/Safelight): a point-based alternative to a fixed 8-band HSL mixer.
 
 Instead of eight preset hue buckets, you drop **points anywhere on a hue/saturation wheel**. Each point selects a smooth *2D* region of colour — a disc on the chromaticity plane, with its own size and softness — and reshapes that region's **hue, saturation and luminance**. Where points overlap, their adjustments add up. It's the right tool when the colour you want to push sits between the stock bands, or when you want to isolate "the saturated blues" without touching the pale ones.
 
 ## Using it
 
-- Open the **Colour Editor** panel in Develop (right rail).
-- **Click the wheel** to drop a colour point. Its angle is the hue, its distance from the centre is the saturation — so a point near the rim targets vivid colours, one near the centre targets muted ones.
-- **Pick from image**: click the eyedropper button, then click anywhere on the photo to drop a point at exactly that colour. It stays armed for multiple picks — press Esc or click the button again to stop. Hold Ctrl/⌘ (or Space) to pan/zoom while picking.
-- **Drag a point** to retarget it; **click a point** to select it (the selected point is drawn larger with a bright halo). **Double-click a point** to remove it.
+- Open the **Continuous 2D Colour Editor** panel in Develop (right rail, or the View menu).
+- **Click the wheel** to drop a colour point. Its angle is the hue, its distance from the centre is the saturation — so a point near the rim targets vivid colours, one near the centre targets muted ones. Hue runs clockwise, as on the Colour Grading wheels.
+- **Pick from image**: click the eyedropper button, then click anywhere on the photo to drop a point at that colour. The pick reads the photo as this extension receives it, so picking a colour another point has already moved lands on the original colour, the one the points select. It stays armed for multiple picks — press Esc or click the button again to stop. With **Add nothing** (below), the pick or wheel click that uses the 8th point also ends picking. Hold Ctrl/⌘ (or Space) to pan/zoom while picking. A pick that adds nothing says why: off the photo, a near-grey spot, all points in use, or, right after a photo opens, a photo still building its adjustments.
+- **Drag a point** to retarget it; **click a point** to select it (the selected point has a white halo). **Double-click a point** to remove it.
 - With a point selected, use the sliders:
   - **Range** — how wide a colour region the point covers.
-  - **Smooth** — how soft the selection's edge is.
+  - **Smoothness** — how soft the selection's edge is.
   - **Hue / Saturation / Luminance** — the adjustment applied to the selected region.
-- The panel header's reset clears all points.
+- To clear every point, right-click the panel header and choose **Reset to defaults**.
 
-Up to 8 points per photo. Everything saves with the edit and undoes/redoes like any slider.
+Up to 8 points per photo. Once all 8 are used, clicking the wheel adds nothing and **Pick from image** is off until you remove one. The **When all points are used** preference can instead move the selected point to the clicked or picked colour. Everything saves with the edit and undoes/redoes like any slider; each step in History names what changed (Add colour point, Move colour point, Colour point hue…), and its tooltip names the point.
+
+## Preferences
+
+Under Preferences › Extensions › Continuous 2D Colour Editor:
+
+- **Luminance strength** — how hard the Luminance slider lifts or drops brightness (0–100, default 60, the built-in HSL mixer's strength). At 100, Luminance −100 reaches black.
+- **Neutral protection** — pixels below this saturation are left untouched, so greys aren't tinted (default 10).
+- **Default range** and **Default smoothness** — the Range and Smoothness a new point starts with.
+- **When all points are used** — **Add nothing** (default) or **Move the selected point**.
 
 ## Colour science
 
@@ -24,10 +33,8 @@ Selection is a smooth radial falloff in the hue–saturation disc, so there are 
 
 ## Installing
 
-This extension is a single self‑contained ESM bundle — no build step.
-
-- **From the store:** publish this repo to GitHub, tag it with the `safelight-extension` topic, and install it from Safelight's Extensions window.
-- **Locally (for development):** enable **Developer Tools** in the Extensions manager and point its dev folder at this repository; Safelight will load `index.js` directly.
+- **From the store:** open Safelight's Extensions window, search the open source extension library for **Continuous 2D Colour Editor**, and install it.
+- **Locally (for development):** this extension is a single self‑contained ESM bundle with no build step. Enable **Developer Tools** in the Extensions manager and point its dev folder at this repository; Safelight will load `index.js` directly. `npm test` runs the tests.
 
 ## Licence
 
