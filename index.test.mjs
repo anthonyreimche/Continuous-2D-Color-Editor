@@ -10,7 +10,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import {
   activate,
   deactivate,
@@ -181,9 +181,20 @@ const EDITED = [224, 212, 47];
 const KCOUNT = "color2d-editor.color.uCPCount";
 const AUTO_DISMISS_MS = 6000; // core's notification-store
 
+// Fills `{name}` placeholders the way core does.
+const fill = (text, values) =>
+  text.replace(/\{(\w+)\}/g, (token, name) => (values?.[name] === undefined ? token : String(values[name])));
+
 // Activate the extension against the stand-in API. `saved` lists [hueTurns, sat]
-// points already in the photo's param bag; `prefs` are the Preferences values.
-function openEditor(saved = [], prefs = {}) {
+// points already in the photo's param bag; `prefs` are the Preferences values;
+// `messages` is the language in use's locale file, English when empty.
+function openEditor(saved = [], prefs = {}, { language = "en", messages = {} } = {}) {
+  // Every key the extension asked api.i18n for.
+  const asked = new Set();
+  const t = (key, values) => {
+    asked.add(key);
+    return fill(messages[key] ?? key, values);
+  };
   const bag = {};
   saved.forEach(([hue, sat], i) => {
     bag[KA(i)] = [hue, sat, 0.6, 0.5];
@@ -258,6 +269,7 @@ function openEditor(saved = [], prefs = {}) {
         };
       },
     },
+    i18n: { t, useT: () => t, language: () => language, useLanguage: () => language, onChange: () => () => {} },
     cursors: { labels: {}, resolve: (token) => `cursor:${token}` },
     stores: { useDevelopStore: Object.assign((select) => select(state), { getState: () => state }) },
     settings: {
@@ -336,7 +348,7 @@ function openEditor(saved = [], prefs = {}) {
 
   return {
     bag, writes, commits, samples, notices, registered, render, pickDrags, pressPick, pickButton, pickOnImage,
-    renderWatch, mountPanel, prefs,
+    renderWatch, mountPanel, prefs, asked,
     rerenders: () => rerenders,
     setPref: (key, value) => {
       prefs[key] = value;
@@ -1126,4 +1138,127 @@ test("a pick that lands on a wheel filled while it waited says why it adds nothi
   assert.equal(openNotices(editor).length, 1);
   assert.match(openNotices(editor)[0].message, /All 8 points are in use/);
   editor.close();
+});
+
+// ---------------------------------------------------------------------------
+// Languages (Safelight 3.2.11, #326): the panel and its notices read their text
+// through api.i18n, keyed by the English; what the extension registers (the
+// panel's title, Preferences) Safelight translates under the same keys. Every
+// locale file translates every key the extension shows.
+// ---------------------------------------------------------------------------
+
+const LOCALES = new URL("./locales/", import.meta.url);
+const locale = (code) => JSON.parse(readFileSync(new URL(`${code}.json`, LOCALES), "utf8"));
+const placeholders = (text) => [...text.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
+
+// Every key the extension shows: what it registers, what its panel asks for with
+// no point, some points and a full wheel under either preference, and every
+// notice a pick can raise.
+async function shownKeys(t) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const keys = new Set([MANIFEST.name]);
+  const collect = (editor) => { for (const k of editor.asked) keys.add(k); };
+  const FULL = Array.from({ length: 8 }, (_, i) => [i / 8, 0.7]);
+
+  const registered = openEditor();
+  const { panel, settings } = registered.registered;
+  keys.add(panel.title);
+  keys.add(settings.title);
+  for (const f of settings.fields) {
+    keys.add(f.label);
+    if (f.hint) keys.add(f.hint);
+    for (const o of f.options ?? []) keys.add(o.label);
+  }
+  registered.render(1);
+  collect(registered);
+  registered.close();
+
+  for (const [saved, prefs] of [[SAVED, {}], [FULL, {}], [FULL, { whenFull: "retarget" }]]) {
+    const editor = openEditor(saved, prefs);
+    editor.render(1);
+    collect(editor);
+    editor.close();
+  }
+
+  for (const answer of [null, [0.5, 0.5, 0.51]]) {
+    const editor = openEditor();
+    editor.sampleWith(() => Promise.resolve(answer));
+    editor.pressPick();
+    await editor.pickOnImage();
+    collect(editor);
+    editor.close();
+  }
+
+  const full = openEditor(FULL.slice(0, 7));
+  let land;
+  full.sampleWith(() => new Promise((resolve) => { land = resolve; }));
+  full.pressPick();
+  await full.pickOnImage();
+  const view = full.render(1);
+  view.press(view.pointerAt({ x: 94, y: 40 }));
+  view.release(view.pointerAt({ x: 94, y: 40 }));
+  land(UNEDITED.map((v) => v / 255));
+  await settle();
+  collect(full);
+  full.close();
+
+  const slow = openEditor();
+  slow.sampleWith(() => new Promise(() => {}));
+  slow.pressPick();
+  await slow.pickOnImage();
+  advance(t, PICK_GIVE_UP_MS);
+  await settle();
+  collect(slow);
+  slow.close();
+  return keys;
+}
+
+test("the manifest declares the languages it ships, and needs the Safelight that reads them", () => {
+  const files = readdirSync(LOCALES).map((f) => f.replace(/\.json$/, "")).sort();
+  assert.deepEqual([...MANIFEST.languages.available].sort(), files);
+  assert.equal(MANIFEST.minAppVersion, "3.2.11");
+});
+
+test("every key it shows is translated in every language, with the same placeholders", async (t) => {
+  const keys = [...(await shownKeys(t))].sort();
+  for (const code of MANIFEST.languages.available) {
+    const table = locale(code);
+    assert.deepEqual(keys.filter((k) => !(k in table)), [], `${code} is missing`);
+    assert.deepEqual(Object.keys(table).filter((k) => !keys.includes(k)), [], `${code} has unused`);
+    for (const k of keys) assert.deepEqual(placeholders(table[k]), placeholders(k), `${code} ${k}`);
+  }
+});
+
+test("the panel reads in the language in use, and keeps History's step names in English", () => {
+  const fr = locale("fr");
+  const editor = openEditor(SAVED, {}, { language: "fr", messages: fr });
+  const tree = panelTree(editor);
+  const root = editor.registered.panel.component();
+  assert.equal(root.props.title, fr[MANIFEST.name]);
+  assert.equal(root.props.id, MANIFEST.name, "the panel keeps its open state under the English name");
+  assert.equal(sliderOf(editor, "range").props.label, fr.Range);
+  assert.equal(sliderOf(editor, "hue").props.label, fr.Hue);
+  const sections = tree.filter((n) => n.type === "Section");
+  assert.deepEqual(sections.map((n) => n.props.title), [fr.Selection, fr.Adjust]);
+  const texts = [...walk(root)].filter((n) => typeof n === "string");
+  assert.ok(texts.includes("1 sur 3"), texts.join(" | "));
+  assert.ok(texts.includes(` ${fr["Pick from image"]}`));
+  assert.equal(wheelOf(tree).props.title, fr["Click to add a colour point, drag one to move it, double-click one to remove it"]);
+  sliderOf(editor, "range").props.onCommit();
+  assert.deepEqual(editor.commits, ["Colour point range"]);
+  editor.close();
+});
+
+test("a pick's notice reads in the language in use", async () => {
+  const de = locale("de");
+  const editor = openEditor(Array.from({ length: 8 }, (_, i) => [i / 8, 0.7]), {}, { language: "de", messages: de });
+  const pick = editor.pickButton();
+  assert.equal(pick.props.title, "Alle 8 Punkte sind belegt. Doppelklicken Sie auf einen im Farbrad, um ihn zu entfernen");
+  editor.close();
+  const grey = openEditor([], {}, { language: "de", messages: de });
+  grey.sampleWith(() => Promise.resolve([0.5, 0.5, 0.51]));
+  grey.pressPick();
+  await grey.pickOnImage();
+  assert.equal(grey.notices[0].message, de["That spot is too close to grey to select. Pick a more colourful one."]);
+  grey.close();
 });

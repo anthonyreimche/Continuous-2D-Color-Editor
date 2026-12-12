@@ -27,6 +27,10 @@ Under Preferences › Extensions › Continuous 2D Colour Editor:
 - **Default range** and **Default smoothness** — the Range and Smoothness a new point starts with.
 - **When all points are used** — **Add nothing** (default) or **Move the selected point**.
 
+## Languages
+
+From 1.1.0, on Safelight 3.2.11 or newer, the panel, its notices and Preferences › Extensions › Continuous 2D Colour Editor follow Safelight's language: English, French, German, Simplified Chinese and Traditional Chinese. The translations are in `locales/`, keyed by the English text. History's step names stay in English, because they are saved with the edit.
+
 ## Colour science
 
 Selection is a smooth radial falloff in the hue–saturation disc, so there are no hard band edges. The adjustments use the same model as Safelight's built‑in HSL mixer: near‑neutral pixels are protected (greys aren't tinted), hue rotates in HSL, saturation is anchored to true luminance, and luminance is a hue‑preserving gain. The work runs per‑pixel on the GPU as a registered processing stage in the display‑adjust phase, so it applies live in Develop and on export.

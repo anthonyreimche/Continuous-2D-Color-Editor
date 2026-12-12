@@ -327,7 +327,7 @@ const PICK_WAITING = "Reading the colour you picked. Right after a photo opens t
 const PICK_STUCK = "Your pick didn't land: the photo is still building its adjustments. Pick again in a moment.";
 const PICK_UNREADABLE = "No colour to read there. Pick on the photo once it has loaded.";
 const PICK_NEUTRAL = "That spot is too close to grey to select. Pick a more colourful one.";
-const PICK_FULL = `All ${MAX_POINTS} points are in use. Double-click one on the wheel to remove it.`;
+const PICK_FULL = "All {max} points are in use. Double-click one on the wheel to remove it.";
 
 function later(ms, fn) {
   const id = setTimeout(() => { _pickTimers.delete(id); fn(); }, ms);
@@ -542,7 +542,9 @@ export function activate(api) {
   let waitingHold = null;
   let stuckNotice = null;
   let reasonNotice = null;
-  const tell = (message, tone = "info") => api.ui.notify({ message, tone });
+  // The notices keep their English here and are translated each time they show.
+  const say = (message) => api.i18n.t(message, { max: MAX_POINTS });
+  const tell = (message, tone = "info") => api.ui.notify({ message: say(message), tone });
   const dropReason = () => { if (reasonNotice) { reasonNotice.close(); reasonNotice = null; } };
   const tellReason = (message) => { dropReason(); reasonNotice = tell(message); };
 
@@ -552,7 +554,7 @@ export function activate(api) {
   const holdWaitingNotice = () => {
     waitingHold = later(PICK_NOTICE_HOLD_MS, () => {
       if (!waitingNotice) return;
-      waitingNotice.update({ message: PICK_WAITING });
+      waitingNotice.update({ message: say(PICK_WAITING) });
       holdWaitingNotice();
     });
   };
@@ -644,6 +646,7 @@ export function activate(api) {
   const wheelPresses = { previous: -1, last: -1 };
 
   function ColorEditorPanel() {
+    const t = api.i18n.useT();
     const paramBag = useDevelopStore((s) => s.paramBag);
     const { selected, picking } = usePicker();
     useWhenFullSetting();
@@ -767,10 +770,10 @@ export function activate(api) {
       key: "wheel",
       ref: wrapRef,
       title: !full
-        ? "Click to add a colour point, drag one to move it, double-click one to remove it"
+        ? t("Click to add a colour point, drag one to move it, double-click one to remove it")
         : blocked
-          ? `All ${MAX_POINTS} points are in use. Double-click one to remove it`
-          : `All ${MAX_POINTS} points are in use. Click to move the selected point there, double-click one to remove it`,
+          ? t("All {max} points are in use. Double-click one to remove it", { max: MAX_POINTS })
+          : t("All {max} points are in use. Click to move the selected point there, double-click one to remove it", { max: MAX_POINTS }),
       onPointerDown: onWheelDown,
       onPointerMove: onWheelMove,
       onPointerUp: onWheelUp,
@@ -795,35 +798,35 @@ export function activate(api) {
         disabled: blocked && !picking,
         onClick: () => ui.set({ picking: !picking }),
         title: blocked
-          ? `All ${MAX_POINTS} points are in use. Double-click one on the wheel to remove it`
+          ? t("All {max} points are in use. Double-click one on the wheel to remove it", { max: MAX_POINTS })
           : full
-            ? "Pick a colour from the image to move the selected point there (Esc or click again to stop)"
-            : "Pick a colour from the image to drop a selection point (Esc or click again to stop)",
-      }, h(PickerIcon, { size: 11 }), " Pick from image"));
+            ? t("Pick a colour from the image to move the selected point there (Esc or click again to stop)")
+            : t("Pick a colour from the image to drop a selection point (Esc or click again to stop)"),
+      }, h(PickerIcon, { size: 11 }), ` ${t("Pick from image")}`));
 
     const pointControls = sel >= 0 ? [
       h(Section, {
         key: "sel",
-        title: "Selection",
-        right: h("span", { title: "Double-click a point on the wheel to remove it" },
-          h(Badge, null, `${active.indexOf(sel) + 1} of ${active.length}`)),
+        title: t("Selection"),
+        right: h("span", { title: t("Double-click a point on the wheel to remove it") },
+          h(Badge, null, t("{index} of {count}", { index: active.indexOf(sel) + 1, count: active.length }))),
       }, h(Stack, { gap: 2 }, [
-        h(Slider, { key: "range", label: "Range", value: Math.round((a[2] / 1.5) * 100),
+        h(Slider, { key: "range", label: t("Range"), value: Math.round((a[2] / 1.5) * 100),
           min: 5, max: 100, defaultValue: 40, onChange: (v) => setA(2, (v / 100) * 1.5), onCommit: () => commit("Colour point range") }),
-        h(Slider, { key: "soft", label: "Smoothness", value: Math.round(a[3] * 100),
+        h(Slider, { key: "soft", label: t("Smoothness"), value: Math.round(a[3] * 100),
           min: 2, max: 100, defaultValue: 50, onChange: (v) => setA(3, v / 100), onCommit: () => commit("Colour point smoothness") }),
       ])),
-      h(Section, { key: "adj", title: "Adjust" }, h(Stack, { gap: 2 }, [
-        h(Slider, { key: "hue", label: "Hue", value: Math.round(b[0] * 100),
+      h(Section, { key: "adj", title: t("Adjust") }, h(Stack, { gap: 2 }, [
+        h(Slider, { key: "hue", label: t("Hue"), value: Math.round(b[0] * 100),
           min: -100, max: 100, defaultValue: 0, onChange: (v) => setB(0, v / 100), onCommit: () => commit("Colour point hue") }),
-        h(Slider, { key: "sat", label: "Saturation", value: Math.round(b[1] * 100),
+        h(Slider, { key: "sat", label: t("Saturation"), value: Math.round(b[1] * 100),
           min: -100, max: 100, defaultValue: 0, onChange: (v) => setB(1, v / 100), onCommit: () => commit("Colour point saturation") }),
-        h(Slider, { key: "lum", label: "Luminance", value: Math.round(b[2] * 100),
+        h(Slider, { key: "lum", label: t("Luminance"), value: Math.round(b[2] * 100),
           min: -100, max: 100, defaultValue: 0, onChange: (v) => setB(2, v / 100), onCommit: () => commit("Colour point luminance") }),
       ])),
     ] : [];
 
-    return h(Panel, { title: NAME }, h(Stack, { gap: 4 }, [pickerRow, wheel, ...pointControls]));
+    return h(Panel, { id: NAME, title: t(NAME) }, h(Stack, { gap: 4 }, [pickerRow, wheel, ...pointControls]));
   }
 
   api.registerPanel({
