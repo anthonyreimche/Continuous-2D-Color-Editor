@@ -22,27 +22,35 @@ const SLOT_ID = "color2d-editor.picker-overlay";
 const MAX_POINTS = 8;
 const TWO_PI = Math.PI * 2;
 
-// Param-bag key helpers. Each point is two vec4 uniforms:
+// Param-bag key helpers. Each point is three vec4 uniforms:
 //   A = (targetHueTurns, targetSat, rangeNorm, softnessNorm)
 //   B = (hueShift, satAdj, lumAdj, active)
+//   C = (targetLightness, lightRangeNorm, 0, lightBandOn)
+// C came in 1.2.0; a point saved before it has none, so its band is off.
 const KA = (i) => `${STAGE_ID}.uCP${i}A`;
 const KB = (i) => `${STAGE_ID}.uCP${i}B`;
+const KC = (i) => `${STAGE_ID}.uCP${i}C`;
 const KCOUNT = `${STAGE_ID}.uCPCount`;
+const KSHOW = `${STAGE_ID}.uCPShow`;
 const ZERO4 = [0, 0, 0, 0];
+const NO_BAND = [0.5, 1, 0, 0];
 
 // ---------------------------------------------------------------------------
 // GPU processing stage
 // ---------------------------------------------------------------------------
 
-// One vec4 pair per point + an active-count for the early-out. Built
+// Three vec4s per point, an active-count for the early-out, and the slot Show
+// draws (-1 for none), which only api.develop.setViewValues sets. Built
 // programmatically so the slot count stays in one place.
 function buildUniforms() {
   const u = [];
   for (let i = 0; i < MAX_POINTS; i++) {
     u.push({ key: `uCP${i}A`, glslType: "vec4", default: [0, 0, 0, 0], label: `Point ${i + 1} selection` });
     u.push({ key: `uCP${i}B`, glslType: "vec4", default: [0, 0, 0, 0], label: `Point ${i + 1} adjustment` });
+    u.push({ key: `uCP${i}C`, glslType: "vec4", default: [0, 0, 0, 0], label: `Point ${i + 1} lightness` });
   }
   u.push({ key: "uCPCount", glslType: "int", default: 0, label: "Points" });
+  u.push({ key: "uCPShow", glslType: "float", default: -1, label: "Show" });
   return u;
 }
 
@@ -93,39 +101,56 @@ vec3 c2d_hsl2rgb(vec3 hsl) {
 }
 float c2d_luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
-// One colour point's contribution. A = (targetHueTurns, targetSat, range, soft),
-// B = (hueShift, satAdj, lumAdj, active). Accumulates (hue, sat, lum) offsets
-// weighted by a smooth 2D selection on the chromaticity disc. No arrays / dynamic
-// indexing — just an explicit call per slot, the most GLSL-portable form.
-void c2d_pt(vec4 A, vec4 B, vec2 pPix, inout vec3 acc) {
-  if (B.w < 0.5) return; // inactive slot
+// How much one colour point selects a pixel. A = (targetHueTurns, targetSat,
+// range, soft), B.w = active, C = (targetLightness, lightRange, 0, bandOn): a
+// smooth disc on the chromaticity plane, narrowed to a lightness band while
+// the band is on, both edges as soft as the point's smoothness.
+float c2d_w(vec4 A, vec4 B, vec4 C, vec3 hsl, vec2 pPix) {
+  if (B.w < 0.5) return 0.0; // inactive slot
   float ta = A.x * 6.28318530718;
   vec2 tPt = A.y * vec2(cos(ta), sin(ta));
   float range = max(A.z, 1e-3);
   float soft = clamp(A.w, 0.02, 1.0);
   float w = 1.0 - smoothstep(range * (1.0 - soft), range, length(pPix - tPt));
-  acc += vec3(B.x, B.y, B.z) * w;
+  if (C.w > 0.5) {
+    float band = max(C.y, 1e-3);
+    w *= 1.0 - smoothstep(band * (1.0 - soft), band, abs(hsl.z - C.x));
+  }
+  return w;
+}
+
+// Accumulates one point's (hue, sat, lum) offsets by its weight, and keeps the
+// weight of the slot Show draws. No arrays / dynamic indexing — just an
+// explicit call per slot, the most GLSL-portable form.
+void c2d_pt(float slot, vec4 A, vec4 B, vec4 C, vec3 hsl, vec2 pPix, inout vec3 acc, inout float shown) {
+  float w = c2d_w(A, B, C, hsl, pPix);
+  acc += B.xyz * w;
+  if (slot == uCPShow) shown = w;
 }
 
 vec3 c2d_apply(vec3 col) {
   if (uCPCount < 1) return col;
-  vec3 hsl = c2d_rgb2hsl(clamp(col, 0.0, 1.0));
+  // HSL is defined on the display range, so a colour past it is selected and
+  // reshaped as its clipped self, and its excess is carried through after.
+  vec3 cc = clamp(col, 0.0, 1.0);
+  vec3 hsl = c2d_rgb2hsl(cc);
   float chromaW = smoothstep(0.0, ${nThresh}, hsl.y); // protect near-neutral pixels
-  if (chromaW < 1e-4) return col;
 
   float pa = hsl.x * 6.28318530718;
   vec2 pPix = hsl.y * vec2(cos(pa), sin(pa)); // pixel on the chromaticity disc
 
   vec3 acc = vec3(0.0); // (hueShift, satAdj, lumAdj)
-  c2d_pt(uCP0A, uCP0B, pPix, acc);
-  c2d_pt(uCP1A, uCP1B, pPix, acc);
-  c2d_pt(uCP2A, uCP2B, pPix, acc);
-  c2d_pt(uCP3A, uCP3B, pPix, acc);
-  c2d_pt(uCP4A, uCP4B, pPix, acc);
-  c2d_pt(uCP5A, uCP5B, pPix, acc);
-  c2d_pt(uCP6A, uCP6B, pPix, acc);
-  c2d_pt(uCP7A, uCP7B, pPix, acc);
-  if (acc == vec3(0.0)) return col; // no point moves this colour: keep its range
+  float shown = 0.0;
+  c2d_pt(0.0, uCP0A, uCP0B, uCP0C, hsl, pPix, acc, shown);
+  c2d_pt(1.0, uCP1A, uCP1B, uCP1C, hsl, pPix, acc, shown);
+  c2d_pt(2.0, uCP2A, uCP2B, uCP2C, hsl, pPix, acc, shown);
+  c2d_pt(3.0, uCP3A, uCP3B, uCP3C, hsl, pPix, acc, shown);
+  c2d_pt(4.0, uCP4A, uCP4B, uCP4C, hsl, pPix, acc, shown);
+  c2d_pt(5.0, uCP5A, uCP5B, uCP5C, hsl, pPix, acc, shown);
+  c2d_pt(6.0, uCP6A, uCP6B, uCP6C, hsl, pPix, acc, shown);
+  c2d_pt(7.0, uCP7A, uCP7B, uCP7C, hsl, pPix, acc, shown);
+  if (uCPShow >= 0.0) return vec3(shown * chromaW);
+  if (chromaW < 1e-4 || acc == vec3(0.0)) return col; // no point moves this colour: keep its range
 
   float hueShift = acc.x * chromaW;
   float satAdj   = acc.y * chromaW;
@@ -137,8 +162,9 @@ vec3 c2d_apply(vec3 col) {
     float L = c2d_luma(rgb);
     rgb = mix(vec3(L), rgb, clamp(1.0 + satAdj, 0.0, 2.0));
   }
+  rgb = col + (rgb - cc);
   if (abs(lumAdj) > 1e-4) rgb *= max(1.0 + lumAdj * ${gain}, 0.0); // hue-preserving luminance
-  return clamp(rgb, 0.0, 1.0);
+  return rgb;
 }
 `;
 }
@@ -156,6 +182,8 @@ const DEFAULT_NEUTRAL_PROTECT = 10; // → threshold 0.10
 // same way the per-point Range/Smoothness sliders do: range = v/100 * 1.5, soft = v/100.
 const DEFAULT_RANGE = 40; // → disc radius 0.60
 const DEFAULT_SMOOTH = 50; // → softness 0.50
+// At 100 a point selects every lightness, as every point did before 1.2.0.
+const DEFAULT_LIGHT_RANGE = 100;
 // What a new point does once all MAX_POINTS are used, from the wheel and the
 // image alike.
 const WHEN_FULL_IGNORE = "ignore";
@@ -168,7 +196,7 @@ export function buildStage(lumGain, neutral) {
     phase: "display-adjust",
     priority: 10, // colour-shape first, before creative effects (vignette/grain)
     // The display's own space: the host adds no clip ahead of the stage, so
-    // colours no point moves keep their range; c2d_apply clips the rest.
+    // every colour keeps its range.
     space: { encoding: "perceptual" },
     glsl: STAGE_GLSL,
     helpers: buildHelpers(neutral, lumGain),
@@ -312,6 +340,8 @@ function makeStore(initial) {
 let _settingsUnsub = null;
 let _retimer = null; // debounce timer for stage re-bake
 let _pickUnsub = null;
+let _showUnsubs = [];
+let _dropShow = null;
 const _pickTimers = new Set();
 
 // A warm pick lands in about a second. Right after a photo opens with a cold
@@ -344,7 +374,7 @@ export function activate(api) {
   const React = api.react;
   const h = React.createElement;
   const { Panel, Slider, PickerIcon } = api.components;
-  const { Button, Section, Stack, Row, Badge } = api.ui;
+  const { Button, Section, Stack, Row, Badge, ColourField, ColourSwatches } = api.ui;
   const useDevelopStore = api.stores.useDevelopStore;
 
   // ---- engine tuning (global preferences, baked into the stage GLSL) ----
@@ -411,6 +441,16 @@ export function activate(api) {
         step: 1,
       },
       {
+        key: "defaultLightRange",
+        label: "Default lightness range",
+        hint: "The Lightness range a new point starts with: how far from its colour's lightness it still selects. 100 selects every lightness.",
+        type: "number",
+        default: DEFAULT_LIGHT_RANGE,
+        min: 5,
+        max: 100,
+        step: 5,
+      },
+      {
         key: "whenFull",
         label: "When all points are used",
         hint: `What clicking the wheel or picking from the image does once all ${MAX_POINTS} points are in use.`,
@@ -442,6 +482,9 @@ export function activate(api) {
   // ---- param-bag accessors (per photo, undoable) ----
   const readA = (bag, i) => bag[KA(i)] || ZERO4;
   const readB = (bag, i) => bag[KB(i)] || ZERO4;
+  const readC = (bag, i) => bag[KC(i)] || NO_BAND;
+  // A lightness band `range` (0..1) wide around `lightness`; at 1 it is off.
+  const band = (lightness, range) => (range >= 1 ? [lightness, 1, 0, 0] : [lightness, range, 0, 1]);
 
   function writeSlots(patch) {
     // Recompute the active count from the freshest state plus this patch, so
@@ -465,8 +508,7 @@ export function activate(api) {
     const bag = useDevelopStore.getState().paramBag;
     const patch = {};
     for (let i = 0; i < MAX_POINTS; i++) {
-      if (bag[KA(i)] !== undefined) patch[KA(i)] = ZERO4;
-      if (bag[KB(i)] !== undefined) patch[KB(i)] = ZERO4;
+      for (const key of [KA(i), KB(i), KC(i)]) if (bag[key] !== undefined) patch[key] = ZERO4;
     }
     if (bag[KCOUNT] !== undefined) patch[KCOUNT] = 0;
     if (Object.keys(patch).length === 0) return;
@@ -475,7 +517,7 @@ export function activate(api) {
   }
 
   // ---- shared UI state (picker mode + selected point) ----
-  const ui = makeStore({ picking: false, selected: -1 });
+  const ui = makeStore({ picking: false, selected: -1, showing: false });
   function usePicker() {
     const [, bump] = React.useState(0);
     React.useEffect(() => ui.subscribe(() => bump((n) => n + 1)), []);
@@ -504,26 +546,58 @@ export function activate(api) {
     return -1;
   };
 
-  // Put a point at a chromaticity-disc position (hue turns, saturation): a free
-  // slot with the user's default selection style, or, once every slot is used and
+  // Put a point at a colour (hue turns, saturation, lightness): a free slot
+  // with the user's default selection style, or, once every slot is used and
   // the preference asks for it, the selected point. Returns the slot written and
   // its history label, or null when nothing was written.
-  function placePoint(hue, sat) {
+  function placePoint(hue, sat, lightness) {
     const bag = useDevelopStore.getState().paramBag;
     const free = freeSlot(bag);
     if (free >= 0) {
       const range = (api.settings.get("defaultRange", DEFAULT_RANGE) / 100) * 1.5;
       const soft = api.settings.get("defaultSmooth", DEFAULT_SMOOTH) / 100;
-      writeSlots({ [KA(free)]: [hue, sat, range, soft], [KB(free)]: [0, 0, 0, 1] });
+      const lightRange = api.settings.get("defaultLightRange", DEFAULT_LIGHT_RANGE) / 100;
+      writeSlots({
+        [KA(free)]: [hue, sat, range, soft],
+        [KB(free)]: [0, 0, 0, 1],
+        [KC(free)]: band(lightness, lightRange),
+      });
       ui.set({ selected: free });
       return { slot: free, label: "Add colour point" };
     }
     const sel = selectedSlot(bag);
     if (!retargetsWhenFull() || sel < 0) return null;
-    const a = readA(bag, sel);
-    writeSlots({ [KA(sel)]: [hue, sat, a[2], a[3]] });
+    writeSlots(retarget(bag, sel, hue, sat, lightness));
     return { slot: sel, label: "Move colour point" };
   }
+
+  // The patch that moves point `i` to a colour, keeping its selection style.
+  function retarget(bag, i, hue, sat, lightness) {
+    const a = readA(bag, i);
+    const c = readC(bag, i);
+    return { [KA(i)]: [hue, sat, a[2], a[3]], [KC(i)]: [lightness, c[1], c[2], c[3]] };
+  }
+
+  function removePoint(i) {
+    const bag = useDevelopStore.getState().paramBag;
+    writeSlots({ [KA(i)]: ZERO4, [KB(i)]: ZERO4, ...(bag[KC(i)] !== undefined ? { [KC(i)]: ZERO4 } : {}) });
+    commit("Remove colour point");
+    ui.set({ selected: -1 });
+  }
+
+  // Show draws the selected point's selection in the live view while the photo
+  // has that point; the value never reaches the edit.
+  let shown = null;
+  function syncShow() {
+    const bag = useDevelopStore.getState().paramBag;
+    const sel = selectedSlot(bag);
+    const want = ui.get().showing && sel >= 0 ? sel : null;
+    if (want === shown) return;
+    shown = want;
+    api.develop.setViewValues(want === null ? null : { [KSHOW]: want });
+  }
+  _showUnsubs = [ui.subscribe(syncShow), useDevelopStore.subscribe(syncShow)];
+  _dropShow = () => api.develop.setViewValues(null);
 
   // A new point has nowhere to go: Pick is off.
   const pickBlocked = (bag) => freeSlot(bag) < 0 && !(retargetsWhenFull() && selectedSlot(bag) >= 0);
@@ -570,8 +644,8 @@ export function activate(api) {
     waitingNotice = null;
   };
 
-  function addPointAt(hue, sat) {
-    const placed = placePoint(hue, sat);
+  function addPointAt(hue, sat, lightness) {
+    const placed = placePoint(hue, sat, lightness);
     if (placed) commit(placed.label);
     else tellReason(PICK_FULL);
     endPickIfBlocked();
@@ -606,12 +680,12 @@ export function activate(api) {
       tellReason(PICK_UNREADABLE);
       return;
     }
-    const [hh, ss] = rgb2hsl(rgb[0], rgb[1], rgb[2]);
+    const [hh, ss, ll] = rgb2hsl(rgb[0], rgb[1], rgb[2]);
     if (ss < 0.04) {
       tellReason(PICK_NEUTRAL);
       return;
     }
-    addPointAt(hh, ss);
+    addPointAt(hh, ss, ll);
   }
 
   // While Pick is armed the extension holds the canvas's pick-drag tool: core
@@ -648,7 +722,7 @@ export function activate(api) {
   function ColorEditorPanel() {
     const t = api.i18n.useT();
     const paramBag = useDevelopStore((s) => s.paramBag);
-    const { selected, picking } = usePicker();
+    const { selected, picking, showing } = usePicker();
     useWhenFullSetting();
     const canvasRef = React.useRef(null);
     const wrapRef = React.useRef(null);
@@ -706,7 +780,7 @@ export function activate(api) {
         return;
       }
       const { hue, sat } = pointToHS(e.clientX, e.clientY);
-      const placed = placePoint(hue, sat);
+      const placed = placePoint(hue, sat, WHEEL_LIGHTNESS);
       if (!placed) return;
       wheelPresses.last = placed.slot;
       dragRef.current = placed;
@@ -735,15 +809,15 @@ export function activate(api) {
       const i = pointAt(e);
       if (i === -1 || i === wheelPresses.previous) return;
       dragRef.current = null;
-      writeSlots({ [KA(i)]: ZERO4, [KB(i)]: ZERO4 });
-      commit("Remove colour point");
-      ui.set({ selected: -1 });
+      removePoint(i);
     };
 
     const a = sel >= 0 ? readA(paramBag, sel) : ZERO4;
     const b = sel >= 0 ? readB(paramBag, sel) : ZERO4;
+    const c = sel >= 0 ? readC(paramBag, sel) : NO_BAND;
     const setA = (idx, val) => { const na = a.slice(); na[idx] = val; writeSlots({ [KA(sel)]: na }); };
     const setB = (idx, val) => { const nb = b.slice(); nb[idx] = val; writeSlots({ [KB(sel)]: nb }); };
+    const lightRange = c[3] >= 0.5 ? Math.round(c[1] * 100) : 100;
 
     // Colour Grading's puck: a white ring around rgba(0,0,0,0.6) over white, an
     // even grey over every hue. The selected one adds a white halo outside a dark gap.
@@ -790,8 +864,9 @@ export function activate(api) {
       ...markers,
     ]);
 
-    const pickerRow = h(Row, { key: "pick", justify: "center" },
+    const pickerRow = h(Row, { key: "pick", gap: 4, justify: "center" }, [
       h(Button, {
+        key: "pick",
         size: "sm",
         active: picking,
         "aria-pressed": picking,
@@ -802,7 +877,57 @@ export function activate(api) {
           : full
             ? t("Pick a colour from the image to move the selected point there (Esc or click again to stop)")
             : t("Pick a colour from the image to drop a selection point (Esc or click again to stop)"),
-      }, h(PickerIcon, { size: 11 }), ` ${t("Pick from image")}`));
+      }, h(PickerIcon, { size: 11 }), ` ${t("Pick from image")}`),
+      h(Button, {
+        key: "show",
+        size: "sm",
+        active: showing && sel >= 0,
+        "aria-pressed": showing && sel >= 0,
+        disabled: sel < 0,
+        title: t("Show what the selected point selects, as white over black"),
+        onClick: () => ui.set({ showing: !showing }),
+      }, t("Show")),
+      h(Button, {
+        key: "delete",
+        size: "sm",
+        disabled: sel < 0,
+        title: t("Delete the selected point"),
+        onClick: () => removePoint(sel),
+      }, t("Delete")),
+    ]);
+
+    const swatches = active.length ? h(ColourSwatches, {
+      key: "points",
+      ariaLabel: t("Colour points"),
+      items: active.map((i) => {
+        const pa = readA(paramBag, i);
+        const [r, g, bl] = hslToRgb(pa[0], Math.min(pa[1], 1), readC(paramBag, i)[0]);
+        return { id: String(i), label: t("Point {number}", { number: i + 1 }), colour: `rgb(${r}, ${g}, ${bl})` };
+      }),
+      value: String(sel),
+      onChange: (id) => ui.set({ selected: Number(id) }),
+    }) : null;
+
+    // The selected point's colour, as the wheel and its lightness band read it.
+    const colourField = sel >= 0 ? h(ColourField, {
+      key: "colour",
+      label: t("Colour"),
+      hue: a[0] * 360,
+      saturation: Math.min(a[1], 1) * 100,
+      lightness: c[0] * 100,
+      pick: { paramBag: { [KCOUNT]: 0 } },
+      title: t("The colour the selected point selects; the eyedropper takes it from the photo"),
+      onChange: ({ hue, saturation, lightness }) => {
+        const bag = useDevelopStore.getState().paramBag;
+        const pa = readA(bag, sel);
+        const pc = readC(bag, sel);
+        writeSlots(retarget(bag, sel,
+          hue / 360,
+          saturation === undefined ? pa[1] : saturation / 100,
+          lightness === undefined ? pc[0] : lightness / 100));
+      },
+      onCommit: () => commit("Move colour point"),
+    }) : null;
 
     const pointControls = sel >= 0 ? [
       h(Section, {
@@ -815,6 +940,9 @@ export function activate(api) {
           min: 5, max: 100, defaultValue: 40, onChange: (v) => setA(2, (v / 100) * 1.5), onCommit: () => commit("Colour point range") }),
         h(Slider, { key: "soft", label: t("Smoothness"), value: Math.round(a[3] * 100),
           min: 2, max: 100, defaultValue: 50, onChange: (v) => setA(3, v / 100), onCommit: () => commit("Colour point smoothness") }),
+        h(Slider, { key: "light", label: t("Lightness range"), value: lightRange,
+          min: 5, max: 100, defaultValue: 100, onChange: (v) => writeSlots({ [KC(sel)]: band(c[0], v / 100) }),
+          onCommit: () => commit("Colour point lightness") }),
       ])),
       h(Section, { key: "adj", title: t("Adjust") }, h(Stack, { gap: 2 }, [
         h(Slider, { key: "hue", label: t("Hue"), value: Math.round(b[0] * 100),
@@ -826,7 +954,8 @@ export function activate(api) {
       ])),
     ] : [];
 
-    return h(Panel, { id: NAME, title: t(NAME) }, h(Stack, { gap: 4 }, [pickerRow, wheel, ...pointControls]));
+    return h(Panel, { id: NAME, title: t(NAME) },
+      h(Stack, { gap: 4 }, [pickerRow, swatches, wheel, colourField, ...pointControls].filter(Boolean)));
   }
 
   api.registerPanel({
@@ -850,6 +979,9 @@ export function deactivate() {
   if (_retimer) { clearTimeout(_retimer); _retimer = null; }
   if (_settingsUnsub) { _settingsUnsub(); _settingsUnsub = null; }
   if (_pickUnsub) { _pickUnsub(); _pickUnsub = null; }
+  for (const stop of _showUnsubs) stop();
+  _showUnsubs = [];
+  if (_dropShow) { _dropShow(); _dropShow = null; }
   for (const id of _pickTimers) clearTimeout(id);
   _pickTimers.clear();
 }

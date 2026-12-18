@@ -32,5 +32,16 @@
   "Reading the colour you picked. Right after a photo opens this can take a while.": "Die aufgenommene Farbe wird gelesen. Direkt nach dem Öffnen eines Fotos kann das eine Weile dauern.",
   "Your pick didn't land: the photo is still building its adjustments. Pick again in a moment.": "Ihre Aufnahme ist nicht angekommen: Das Foto baut seine Anpassungen noch auf. Nehmen Sie gleich noch einmal auf.",
   "No colour to read there. Pick on the photo once it has loaded.": "Dort ist keine Farbe zu lesen. Nehmen Sie auf dem Foto auf, sobald es geladen ist.",
-  "That spot is too close to grey to select. Pick a more colourful one.": "Diese Stelle ist zu nah an Grau, um sie auszuwählen. Nehmen Sie eine farbigere Stelle auf."
+  "That spot is too close to grey to select. Pick a more colourful one.": "Diese Stelle ist zu nah an Grau, um sie auszuwählen. Nehmen Sie eine farbigere Stelle auf.",
+  "Default lightness range": "Standard-Helligkeitsbereich",
+  "The Lightness range a new point starts with: how far from its colour's lightness it still selects. 100 selects every lightness.": "Der Helligkeitsbereich, mit dem ein neuer Punkt beginnt: wie weit um die Helligkeit seiner Farbe er noch auswählt. 100 wählt jede Helligkeit.",
+  "Show": "Einblenden",
+  "Show what the selected point selects, as white over black": "Anzeigen, was der ausgewählte Punkt auswählt, als Weiß auf Schwarz",
+  "Delete": "Löschen",
+  "Delete the selected point": "Den ausgewählten Punkt löschen",
+  "Colour points": "Farbpunkte",
+  "Point {number}": "Punkt {number}",
+  "Colour": "Farbe",
+  "The colour the selected point selects; the eyedropper takes it from the photo": "Die Farbe, die der ausgewählte Punkt auswählt; die Pipette nimmt sie aus dem Foto auf",
+  "Lightness range": "Helligkeitsbereich"
 }

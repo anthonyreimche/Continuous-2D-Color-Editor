@@ -32,5 +32,16 @@
   "Reading the colour you picked. Right after a photo opens this can take a while.": "Lecture de la couleur prélevée. Juste après l'ouverture d'une photo, cela peut prendre un moment.",
   "Your pick didn't land: the photo is still building its adjustments. Pick again in a moment.": "Votre prélèvement n'a pas abouti : la photo prépare encore ses réglages. Prélevez à nouveau dans un instant.",
   "No colour to read there. Pick on the photo once it has loaded.": "Aucune couleur à lire à cet endroit. Prélevez sur la photo une fois qu'elle est chargée.",
-  "That spot is too close to grey to select. Pick a more colourful one.": "Cet endroit est trop proche du gris pour être sélectionné. Prélevez-en un plus coloré."
+  "That spot is too close to grey to select. Pick a more colourful one.": "Cet endroit est trop proche du gris pour être sélectionné. Prélevez-en un plus coloré.",
+  "Default lightness range": "Plage de clarté par défaut",
+  "The Lightness range a new point starts with: how far from its colour's lightness it still selects. 100 selects every lightness.": "La Plage de clarté d'un nouveau point : jusqu'où il sélectionne encore autour de la clarté de sa couleur. 100 sélectionne toutes les clartés.",
+  "Show": "Afficher",
+  "Show what the selected point selects, as white over black": "Afficher ce que le point sélectionné sélectionne, en blanc sur noir",
+  "Delete": "Supprimer",
+  "Delete the selected point": "Supprimer le point sélectionné",
+  "Colour points": "Points de couleur",
+  "Point {number}": "Point {number}",
+  "Colour": "Couleur",
+  "The colour the selected point selects; the eyedropper takes it from the photo": "La couleur que sélectionne le point sélectionné ; la pipette la prélève dans la photo",
+  "Lightness range": "Plage de clarté"
 }

@@ -32,5 +32,16 @@
   "Reading the colour you picked. Right after a photo opens this can take a while.": "正在讀取所擷取的顏色。相片剛開啟時，這可能需要一些時間。",
   "Your pick didn't land: the photo is still building its adjustments. Pick again in a moment.": "擷取未生效：相片仍在建立其調整。請稍後再擷取一次。",
   "No colour to read there. Pick on the photo once it has loaded.": "此處沒有可讀取的顏色。請在相片載入完成後在相片上擷取。",
-  "That spot is too close to grey to select. Pick a more colourful one.": "該處過於接近灰色，無法選取。請擷取顏色更鮮明的位置。"
+  "That spot is too close to grey to select. Pick a more colourful one.": "該處過於接近灰色，無法選取。請擷取顏色更鮮明的位置。",
+  "Default lightness range": "預設亮度範圍",
+  "The Lightness range a new point starts with: how far from its colour's lightness it still selects. 100 selects every lightness.": "新點的初始亮度範圍：在其顏色亮度周圍多遠仍會被選取。100 選取所有亮度。",
+  "Show": "顯示",
+  "Show what the selected point selects, as white over black": "以黑底白色顯示所選點選取的區域",
+  "Delete": "刪除",
+  "Delete the selected point": "刪除所選點",
+  "Colour points": "顏色點",
+  "Point {number}": "點 {number}",
+  "Colour": "顏色",
+  "The colour the selected point selects; the eyedropper takes it from the photo": "所選點選取的顏色；滴管從相片中擷取",
+  "Lightness range": "亮度範圍"
 }

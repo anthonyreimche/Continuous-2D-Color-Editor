@@ -158,6 +158,8 @@ test("the colour drawn under a point is the colour that point selects", () => {
 // The saved format: one pair of vec4s per slot in the develop param bag.
 const KA = (i) => `color2d-editor.color.uCP${i}A`;
 const KB = (i) => `color2d-editor.color.uCP${i}B`;
+const KC = (i) => `color2d-editor.color.uCP${i}C`;
+const KSHOW = "color2d-editor.color.uCPShow";
 
 function* walk(node) {
   yield node;
@@ -224,6 +226,8 @@ function openEditor(saved = [], prefs = {}, { language = "en", messages = {} } =
   const settingListeners = new Set();
   let rerenders = 0;
   let pickDragHeld = false;
+  const viewValues = [];
+  const storeListeners = new Set();
   activate({
     react: {
       createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
@@ -233,6 +237,7 @@ function openEditor(saved = [], prefs = {}, { language = "en", messages = {} } =
     },
     develop: {
       setPickDrag: (tool) => { pickDrags.push(tool); },
+      setViewValues: (values) => { viewValues.push(values); },
       usePickDragHeld: () => pickDragHeld,
       sampleView: (point, paramBag) => {
         samples.push({ point, paramBag });
@@ -244,6 +249,7 @@ function openEditor(saved = [], prefs = {}, { language = "en", messages = {} } =
     // Core has notify under ui only (3.2.8 and 3.2.9); there is no top-level api.notify.
     ui: {
       Button: "Button", Section: "Section", Stack: "Stack", Row: "Row", Badge: "Badge", tokens: TOKENS,
+      ColourField: "ColourField", ColourSwatches: "ColourSwatches",
       // As core's notification store does on 3.2.8 and 3.2.9: an info or success
       // notice with no progress or action goes AUTO_DISMISS_MS after it was shown
       // or last updated, and updating one that has gone does nothing.
@@ -271,7 +277,12 @@ function openEditor(saved = [], prefs = {}, { language = "en", messages = {} } =
     },
     i18n: { t, useT: () => t, language: () => language, useLanguage: () => language, onChange: () => () => {} },
     cursors: { labels: {}, resolve: (token) => `cursor:${token}` },
-    stores: { useDevelopStore: Object.assign((select) => select(state), { getState: () => state }) },
+    stores: {
+      useDevelopStore: Object.assign((select) => select(state), {
+        getState: () => state,
+        subscribe: (listener) => { storeListeners.add(listener); return () => storeListeners.delete(listener); },
+      }),
+    },
     settings: {
       get: (key, fallback) => (key in prefs ? prefs[key] : fallback),
       set: (key, value) => {
@@ -348,7 +359,13 @@ function openEditor(saved = [], prefs = {}, { language = "en", messages = {} } =
 
   return {
     bag, writes, commits, samples, notices, registered, render, pickDrags, pressPick, pickButton, pickOnImage,
-    renderWatch, mountPanel, prefs, asked,
+    renderWatch, mountPanel, prefs, asked, viewValues,
+    // Another photo opened: its own bag, as the develop store swaps it in.
+    openPhoto: (next) => {
+      for (const key of Object.keys(bag)) delete bag[key];
+      Object.assign(bag, next);
+      for (const listener of [...storeListeners]) listener(state, state);
+    },
     rerenders: () => rerenders,
     setPref: (key, value) => {
       prefs[key] = value;
@@ -418,7 +435,7 @@ test("activate registers the stage, settings, panel and picker watch slot the ap
   const { stage, settings, panel, slot } = editor.registered;
   assert.equal(stage.id, "color2d-editor.color");
   assert.equal(stage.phase, "display-adjust");
-  const keys = Array.from({ length: 8 }, (_, i) => [`uCP${i}A`, `uCP${i}B`]).flat().concat("uCPCount");
+  const keys = Array.from({ length: 8 }, (_, i) => [`uCP${i}A`, `uCP${i}B`, `uCP${i}C`]).flat().concat("uCPCount", "uCPShow");
   assert.deepEqual(stage.uniforms.map((u) => u.key), keys);
   assert.ok(Array.isArray(settings.fields));
   assert.equal(panel.id, "color2d-editor.panel");
@@ -443,10 +460,10 @@ test("colours no point moves pass through before any clip", () => {
   const apply = helpers.slice(helpers.indexOf("vec3 c2d_apply(vec3 col)"));
   const noPoints = apply.indexOf("if (uCPCount < 1) return col;");
   const firstClip = apply.indexOf("clamp(col, 0.0, 1.0)");
-  const untouched = apply.indexOf("if (acc == vec3(0.0)) return col;");
+  const untouched = apply.indexOf("if (chromaW < 1e-4 || acc == vec3(0.0)) return col;");
   const roundTrip = apply.indexOf("c2d_hsl2rgb(hsl)");
   assert.ok(noPoints > 0 && noPoints < firstClip, "no points: pass through before clipping");
-  assert.ok(untouched > apply.indexOf("c2d_pt(uCP7A, uCP7B, pPix, acc);"), "the zero-weight guard follows the point loop");
+  assert.ok(untouched > apply.indexOf("c2d_pt(7.0, uCP7A, uCP7B, uCP7C, hsl, pPix, acc, shown);"), "the zero-weight guard follows the point loop");
   assert.ok(untouched > 0 && untouched < roundTrip, "zero weight: pass through before the HSL round trip");
   editor.close();
 });
@@ -565,7 +582,7 @@ test("the selected point's sliders sit in kit Sections over Stack gap 2, under a
     assert.equal(stack.props.gap, 2);
     return [...walk(stack.children)].filter((n) => isElement(n) && n.type === "Slider").map((n) => n.key ?? n.props.key);
   });
-  assert.deepEqual(sliderKeys, [["range", "soft"], ["hue", "sat", "lum"]]);
+  assert.deepEqual(sliderKeys, [["range", "soft", "light"], ["hue", "sat", "lum"]]);
   const right = sections[0].props.right;
   assert.match(right.props.title, /Double-click/);
   assert.ok([...walk(right)].some((n) => isElement(n) && n.type === "Badge"));
@@ -806,7 +823,7 @@ test("each history step names what changed", () => {
   view.press(empty); view.release(empty);
   const placed = view.pointerAt(wheelMarkerPos(editor.bag[KA(1)], SIZE));
   view.press(placed); view.move(view.pointerAt({ x: 70, y: 150 })); view.release(placed);
-  for (const key of ["range", "soft", "hue", "sat", "lum"]) sliderOf(editor, key).props.onCommit();
+  for (const key of ["range", "soft", "light", "hue", "sat", "lum"]) sliderOf(editor, key).props.onCommit();
   const moved = view.pointerAt(wheelMarkerPos(editor.bag[KA(1)], SIZE));
   view.press(moved); view.release(moved);
   view.press(moved); view.release(moved);
@@ -818,6 +835,7 @@ test("each history step names what changed", () => {
     "Move colour point",
     "Colour point range",
     "Colour point smoothness",
+    "Colour point lightness",
     "Colour point hue",
     "Colour point saturation",
     "Colour point luminance",
@@ -836,6 +854,9 @@ test("the stage's values have names for History's step tooltips", () => {
   assert.equal(labels.uCP0B, "Point 1 adjustment");
   assert.equal(labels.uCP7A, "Point 8 selection");
   assert.equal(labels.uCP7B, "Point 8 adjustment");
+  assert.equal(labels.uCP0C, "Point 1 lightness");
+  assert.equal(labels.uCP7C, "Point 8 lightness");
+  assert.equal(labels.uCPShow, "Show");
   assert.equal(labels.uCPCount, "Points");
   editor.close();
 });
@@ -1261,4 +1282,162 @@ test("a pick's notice reads in the language in use", async () => {
   await grey.pickOnImage();
   assert.equal(grey.notices[0].message, de["That spot is too close to grey to select. Pick a more colourful one."]);
   grey.close();
+});
+
+// ---------------------------------------------------------------------------
+// Point colour (#398): each point listed by its swatch, its colour fine-tuned
+// in core's Colour field, a lightness band, Show and Delete.
+// ---------------------------------------------------------------------------
+
+const swatchesOf = (editor) => panelTree(editor).find((n) => n.type === "ColourSwatches");
+const fieldOf = (editor) => panelTree(editor).find((n) => n.type === "ColourField");
+const buttonOf = (editor, label) =>
+  panelTree(editor).find((n) => n.type === "Button" && [...walk(n.children)].includes(label));
+
+test("each point is listed by a swatch of the colour it selects, and a swatch selects its point", () => {
+  const editor = openEditor(SAVED);
+  editor.bag[KC(1)] = [0.25, 1, 0, 0];
+  const swatches = swatchesOf(editor);
+  assert.deepEqual(swatches.props.items.map((s) => s.id), ["0", "1", "2"]);
+  assert.deepEqual(swatches.props.items.map((s) => s.label), ["Point 1", "Point 2", "Point 3"]);
+  assert.equal(swatches.props.items[0].colour, "rgb(242, 13, 13)", "red at its saturation, lightness 50");
+  const [r, g, b] = swatches.props.items[1].colour.match(/\d+/g).map(Number);
+  near(rgb2hsl(r / 255, g / 255, b / 255)[2], 0.25, 0.01, "a picked point's swatch carries its lightness");
+  assert.equal(swatches.props.value, "0");
+  swatches.props.onChange("2");
+  assert.equal(swatchesOf(editor).props.value, "2");
+  assert.equal(sliderOf(editor, "range").props.value, 40);
+  editor.close();
+});
+
+test("an empty photo lists no swatches", () => {
+  const editor = openEditor();
+  assert.equal(swatchesOf(editor), undefined);
+  editor.close();
+});
+
+test("the Colour field moves the selected point and samples the photo without this extension's points", () => {
+  const editor = openEditor(SAVED);
+  const field = fieldOf(editor);
+  near(field.props.hue, 0, 1e-9, "hue in degrees");
+  near(field.props.saturation, 90, 1e-9, "saturation in percent");
+  assert.equal(field.props.lightness, 50, "a point saved before lightness reads as 50");
+  assert.deepEqual(field.props.pick, { paramBag: { [KCOUNT]: 0 } });
+  field.props.onChange({ hue: 120, saturation: 40, lightness: 30 });
+  near(editor.bag[KA(0)][0], 1 / 3, 1e-9, "hue turns");
+  near(editor.bag[KA(0)][1], 0.4, 1e-9, "saturation");
+  assert.deepEqual(editor.bag[KA(0)].slice(2), [0.6, 0.5], "range and smoothness kept");
+  near(editor.bag[KC(0)][0], 0.3, 1e-9, "lightness");
+  field.props.onCommit();
+  assert.deepEqual(editor.commits, ["Move colour point"]);
+  editor.close();
+});
+
+test("a picked point keeps the lightness it was picked at", async () => {
+  const editor = openEditor();
+  editor.pressPick();
+  await editor.pickOnImage();
+  const l = rgb2hsl(...UNEDITED.map((v) => v / 255))[2];
+  near(editor.bag[KC(0)][0], l, 1e-9, "target lightness");
+  assert.deepEqual(editor.bag[KC(0)].slice(1), [1, 0, 0], "every lightness by default");
+  editor.close();
+});
+
+test("Lightness range narrows the selection to the point's lightness, and 100 selects every lightness", () => {
+  const editor = openEditor(SAVED);
+  assert.equal(sliderOf(editor, "light").props.value, 100);
+  assert.equal(sliderOf(editor, "light").props.label, "Lightness range");
+  sliderOf(editor, "light").props.onChange(30);
+  assert.deepEqual(editor.bag[KC(0)], [0.5, 0.3, 0, 1]);
+  assert.equal(sliderOf(editor, "light").props.value, 30);
+  sliderOf(editor, "light").props.onChange(100);
+  assert.deepEqual(editor.bag[KC(0)], [0.5, 1, 0, 0]);
+  editor.close();
+});
+
+test("Default lightness range is a preference new points start with", async () => {
+  const editor = openEditor([], { defaultLightRange: 40 });
+  const field = editor.registered.settings.fields.find((f) => f.key === "defaultLightRange");
+  assert.equal(field.default, 100);
+  assert.equal(field.label, "Default lightness range");
+  editor.pressPick();
+  await editor.pickOnImage();
+  assert.deepEqual(editor.bag[KC(0)].slice(1), [0.4, 0, 1]);
+  editor.close();
+});
+
+test("the stage weighs a point by lightness only while its band is on", () => {
+  const editor = openEditor();
+  const { helpers } = editor.registered.stage;
+  const weight = helpers.slice(helpers.indexOf("float c2d_w("), helpers.indexOf("void c2d_pt("));
+  assert.match(weight, /if \(C\.w > 0\.5\)/);
+  assert.match(weight, /abs\(hsl\.z - C\.x\)/);
+  editor.close();
+});
+
+test("the stage never clips the colour it returns: a colour past the display range keeps its excess", () => {
+  const editor = openEditor();
+  const { helpers } = editor.registered.stage;
+  const apply = helpers.slice(helpers.indexOf("vec3 c2d_apply(vec3 col)"));
+  assert.doesNotMatch(apply, /return clamp\(/);
+  assert.doesNotMatch(apply, /clamp\(rgb/);
+  assert.match(apply, /col \+ \(rgb - cc\)/);
+  editor.close();
+});
+
+test("Show draws the selected point's selection in the live view only, and lets go when off", () => {
+  const editor = openEditor(SAVED);
+  const show = buttonOf(editor, "Show");
+  assert.equal(show.props.active, false);
+  assert.equal(show.props.title, "Show what the selected point selects, as white over black");
+  show.props.onClick();
+  assert.deepEqual(editor.viewValues.at(-1), { [KSHOW]: 0 });
+  assert.equal(buttonOf(editor, "Show").props.active, true);
+  swatchesOf(editor).props.onChange("2");
+  assert.deepEqual(editor.viewValues.at(-1), { [KSHOW]: 2 });
+  buttonOf(editor, "Show").props.onClick();
+  assert.equal(editor.viewValues.at(-1), null);
+  assert.ok(!Object.keys(editor.bag).includes(KSHOW), "never written to the edit");
+  editor.close();
+});
+
+test("Show lets go on a photo without the point, and when the extension stops", () => {
+  const editor = openEditor(SAVED);
+  buttonOf(editor, "Show").props.onClick();
+  editor.openPhoto({ [KCOUNT]: 0 });
+  assert.equal(editor.viewValues.at(-1), null);
+  editor.openPhoto({ [KA(0)]: [0, 0.9, 0.6, 0.5], [KB(0)]: [0, 0, 0, 1], [KCOUNT]: 1 });
+  assert.deepEqual(editor.viewValues.at(-1), { [KSHOW]: 0 });
+  editor.close();
+  assert.equal(editor.viewValues.at(-1), null);
+});
+
+test("Show and Delete are off with no point", () => {
+  const editor = openEditor();
+  assert.equal(buttonOf(editor, "Show").props.disabled, true);
+  assert.equal(buttonOf(editor, "Delete").props.disabled, true);
+  editor.close();
+});
+
+test("Delete removes the selected point as one undo step", () => {
+  const editor = openEditor(SAVED);
+  editor.bag[KC(1)] = [0.3, 0.4, 0, 1];
+  swatchesOf(editor).props.onChange("1");
+  const del = buttonOf(editor, "Delete");
+  assert.equal(del.props.title, "Delete the selected point");
+  del.props.onClick();
+  assert.deepEqual(activeSlots(editor.bag), [0, 2]);
+  assert.deepEqual(editor.bag[KC(1)], [0, 0, 0, 0]);
+  assert.equal(editor.bag[KCOUNT], 2);
+  assert.deepEqual(editor.commits, ["Remove colour point"]);
+  editor.close();
+});
+
+test("Reset clears each point's lightness band too", () => {
+  const editor = openEditor(SAVED);
+  editor.bag[KC(0)] = [0.3, 0.4, 0, 1];
+  editor.registered.panel.onReset();
+  assert.deepEqual(editor.bag[KC(0)], [0, 0, 0, 0]);
+  assert.ok(!(KC(1) in editor.writes[0]), "only the keys the photo holds");
+  editor.close();
 });

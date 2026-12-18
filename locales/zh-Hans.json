@@ -32,5 +32,16 @@
   "Reading the colour you picked. Right after a photo opens this can take a while.": "正在读取所拾取的颜色。照片刚打开时，这可能需要一些时间。",
   "Your pick didn't land: the photo is still building its adjustments. Pick again in a moment.": "拾取未生效：照片仍在构建其调整。请稍后再拾取一次。",
   "No colour to read there. Pick on the photo once it has loaded.": "此处没有可读取的颜色。请在照片加载完成后在照片上拾取。",
-  "That spot is too close to grey to select. Pick a more colourful one.": "该处过于接近灰色，无法选择。请拾取颜色更鲜明的位置。"
+  "That spot is too close to grey to select. Pick a more colourful one.": "该处过于接近灰色，无法选择。请拾取颜色更鲜明的位置。",
+  "Default lightness range": "默认亮度范围",
+  "The Lightness range a new point starts with: how far from its colour's lightness it still selects. 100 selects every lightness.": "新点的初始亮度范围：在其颜色亮度周围多远仍会被选中。100 选中所有亮度。",
+  "Show": "显示",
+  "Show what the selected point selects, as white over black": "以黑底白色显示所选点选中的区域",
+  "Delete": "删除",
+  "Delete the selected point": "删除所选点",
+  "Colour points": "颜色点",
+  "Point {number}": "点 {number}",
+  "Colour": "颜色",
+  "The colour the selected point selects; the eyedropper takes it from the photo": "所选点选中的颜色；吸管从照片中拾取",
+  "Lightness range": "亮度范围"
 }
